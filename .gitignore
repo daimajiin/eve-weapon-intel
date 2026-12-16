@@ -1,0 +1,26 @@
+# Rust and generated packages
+/target/
+/dist/
+/build/
+*.pdb
+
+# Local EVE logs, settings and exports
+*.log
+!/tests/fixtures/*.log
+*.dat
+/Gamelogs/
+/logs/
+settings.json
+parsed.json
+
+# Credentials and machine-specific files
+.env
+.env.*
+!.env.example
+*.p12
+*.pfx
+*.key
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

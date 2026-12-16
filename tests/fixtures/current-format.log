@@ -1,0 +1,17 @@
+------------------------------------------------------------
+  Gamelog
+  Listener: Sample Pilot
+  Session Started: 2026.12.14 17:00:00
+------------------------------------------------------------
+[ 2026.12.14 17:00:01 ] (combat) <color=0xffcc0000><b>14</b> <font size=10>from</font> <b>Arch Gistii Thug</b> - Nova Light Missile - Hits
+[ 2026.12.14 17:00:02 ] (combat) <color=0xffcc0000><b>4</b> <font size=10>from</font> <b>Arch Gistii Thug</b> - Grazes
+[ 2026.12.14 17:00:03 ] (combat) <color=0xff00ffff><b>136</b> <font size=10>to</font> <b>Enemy Pilot[CORP](Vargur)</b> - Infiltrator II - Smashes
+[ 2026.12.14 17:00:04 ] (combat) ExampleAlpha misses you completely - Mega Pulse Laser II
+[ 2026.12.14 17:00:05 ] (combat) Berserker II belonging to Example Beta Pilot misses you completely - Berserker II
+[ 2026.12.14 17:00:06 ] (combat) Your group of Heavy Neutron Blaster II misses ExampleGamma completely - Heavy Neutron Blaster II
+[ 2026.12.14 17:00:07 ] (combat) Hospodar Liminal Damavik - Majorana Light Missile - Hits
+[ 2026.12.14 17:00:08 ] (combat) <color=0xff7fffff><b>360 GJ</b> energy neutralized Vargur / Example Delta TSTC / - Medium Energy Neutralizer II
+[ 2026.12.14 17:00:09 ] (combat) <color=0xffe57f7f><b>419 GJ</b> energy neutralized Nightmare / ExampleAlpha TSTA / - Heavy Abyssal Energy Neutralizer
+[ 2026.12.14 17:00:10 ] (combat) <color=0xff7fffff><b>+8 GJ</b> energy drained from Ishtar / ExampleEpsilon TSTD / - Small Energy Nosferatu II
+[ 2026.12.14 17:00:11 ] (combat) <color=0xffffffff><b>Warp scramble attempt</b> <font>from</font> <b>Arch Gistii Thug</b> <font>to</font> <b>Sample Ship / Sample Pilot CORP /</b>
+[ 2026.12.14 17:00:12 ] (combat) <color=0xffffffff><b>Warp disruption attempt</b> <font>from</font> <b>you</b> <font>to</font> <b>Nightmare / Enemy Pilot CORP /</b>

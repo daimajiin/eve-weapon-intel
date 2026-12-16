@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=EVE Weapon Intel
+Comment=Monitor incoming EVE Online combat log entries
+Exec=eve-weapon-intel
+Icon=eve-weapon-intel
+Terminal=false
+Categories=Utility;
+StartupWMClass=eve-weapon-intel

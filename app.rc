@@ -1,0 +1,2 @@
+// The Windows Explorer/taskbar icon for the GUI executable.
+1 ICON "assets\\eve-weapon-intel.ico"
