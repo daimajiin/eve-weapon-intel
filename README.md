@@ -60,30 +60,202 @@ ordinary builds do not need Python or Pillow for icon creation.
 
 1. Start EVE Online and enable combat logging.
 2. Launch EVE Weapon Intel, click **Open log** and choose the active Gamelog.
-3. Keep the compact window visible during combat.
+3. After seven seconds of edit inactivity, the window becomes a borderless
+   overlay. Press **Ctrl+Shift+0** to reopen settings. If global shortcut
+   registration is unavailable, double-click the interactive fallback overlay.
 
 The application begins monitoring at the end of the chosen file. It ignores
-older entries and polls for new complete lines every 300 ms. Choose the active
-file again when starting a new game session with a different Gamelog.
+older entries and polls for new complete lines every 300 ms. In the default
+profile, manually choose the active file when a new game session begins.
+Character profiles can automatically find and switch logs (see below).
 
 - Ship name first, pilot name second (when the ship is known).
 - Exact logged weapon and hostile module names. Broader weapon families are
   available by hovering over the item, and are not repeated on a separate row.
 - Active attackers appear brighter and higher; order stays stable within an
-  activity tier. Old attackers disappear after the configured inactivity time.
+  activity tier. The optional **Sort by damage** checkbox changes the order to
+  descending damage percentages, keeping activity order when damage is equal.
+  Old attackers disappear after the configured inactivity time.
 - Always-on-top mode, semi-transparency and a 180 × 140 logical-point minimum window size.
 - Settings are stored locally in the OS-specific user config directory and saved
-  only after changes: toggles immediately, inactivity and transparency sliders after 350 ms,
+  only after changes: toggles immediately, inactivity, damage-reset and transparency sliders after 350 ms,
   position and size after 650 ms. Pending changes are saved on normal close.
+
+## Character profiles and automatic Gamelog discovery (0.6.12)
+
+Start the utility without arguments for the default profile. Select a Gamelog
+manually once using **Open log**: its parent directory is saved in
+`settings.json` together with the other default preferences. No directory is
+guessed or hardcoded. Then launch the utility with the character's nickname as
+one quoted command-line argument (or use `--character "Character Name"`).
+
+Windows (PowerShell):
+
+```powershell
+Start-Process -FilePath ".\eve-weapon-intel.exe" -ArgumentList '"Alpha Pilot"'
+Start-Process -FilePath ".\eve-weapon-intel.exe" -ArgumentList '"Beta Pilot"'
+```
+
+macOS (run from the extracted release directory):
+
+```sh
+open -n "./EVE Weapon Intel.app" --args "Alpha Pilot"
+open -n "./EVE Weapon Intel.app" --args "Beta Pilot"
+```
+
+Linux:
+
+```sh
+./eve-weapon-intel "Alpha Pilot" &
+./eve-weapon-intel "Beta Pilot" &
+```
+
+From source, use `cargo run --release -- "Alpha Pilot"`.
+Each character gets an independent file in `profiles/character-<name>.json`
+inside the existing OS-specific configuration directory. The name is
+case-normalized and unsafe filename bytes are percent-encoded. On first
+launch, the file is initialized from the saved default settings, including
+the log directory, sorting, dimensions, position and transparency. Changing
+one character's preferences does not change the default or other profiles.
+An existing character profile with no configured folder can inherit a folder
+subsequently set in the default profile. Launch one instance per distinct
+character; launching the same profile twice shares its settings file.
+
+In a named profile, the **Open log** dialog sets the search directory even if
+the selected file belongs to another character. The program opens only a
+Gamelog whose localized **Listener** header matches the profile, ignoring case.
+The filename may contain a character ID rather than the nickname.
+
+- A background search runs immediately and then at most once every 15 seconds
+  (manual selection initiates a fresh search). Candidates are sorted by
+  modification time, with a filename tie-breaker. When a file is already
+  monitored, only newer candidates are inspected; unchanged headers are cached.
+- A new matching log switches that instance automatically and clears its
+  previous encounter. A pre-existing session opens at EOF. For a new session
+  whose header confirms it started after application launch, the initial
+  records are read too, so combat in the search interval is not discarded.
+  If the start time is unknown or the file was already monitored, open at EOF.
+- Other characters' logs are never selected for the named profile. An empty
+  directory or missing matching file is retried at the same interval.
+- The global Ctrl+Shift+0 shortcut opens settings in all running instances.
+  One instance registers the shortcut and relays the event to the others
+  over local loopback UDP (port 47382). This channel carries only shortcut
+  and keepalive messages, never logs or character data. If the owner exits,
+  another instance can take over. When the shared shortcut is unavailable,
+  overlays fall back to normal mouse input and double-click to reopen.
+
+## Encounter damage share (0.6.11)
+
+Each attacker card displays its share of total **logged incoming HP damage**
+for the current encounter, aligned to the card's right edge. The
+**Damage reset** slider (10–300 seconds, default 60) is available in edit
+mode and saved with the other settings. Existing settings migrate the previous
+damage-window value to this new inactivity timeout.
+
+- Every positive numeric incoming hit adds to the encounter totals and
+  restarts the global damage inactivity timer. Misses, outgoing fire,
+  capacitor effects and events without numerical damage do not restart it.
+- Earlier damage remains part of the encounter regardless of its age.
+  Percentages do not drift between incoming hits. A continuous encounter
+  may last longer than five minutes.
+- After the configured number of seconds with no incoming damage from any
+  attacker, all damage totals and percentages reset to zero simultaneously.
+  The next hit starts a new encounter. Shortening the timeout can trigger
+  an immediate reset; increasing it does not restore cleared totals.
+
+Reset timing uses UTC combat log timestamps and is checked whenever the log
+is polled, including when there are no new lines. Delayed read batches are
+processed in chronological order across attackers so a gap within a batch
+also ends the encounter. The system clock must be reasonably synchronized
+with EVE UTC time.
+
+Hiding an inactive card does not remove its damage from the encounter.
+Different known hulls of the same pilot are counted separately; pilot-only
+records use the available identity from the log and current contact. Visible
+rounded percentages do not always sum to 100%. Selecting another log clears
+the encounter. Only accumulated totals for each source are kept in memory,
+not individual hit history. No extra combat data is written to disk.
+
+## Neutralizer count estimates (0.6.9)
+
+Incoming energy-neutralization lines now show the estimated number of identical
+modules per pilot and current ship, for example:
+
+```text
+Nightmare — ExampleAlpha · 2s
+◈ ≈2× Heavy Abyssal Energy Neutralizer
+```
+
+The counter uses the timestamps in the Gamelog, not the time when a batch is
+read. Actual activations of the same model inside a short rolling window are
+counted, including events with identical timestamps. The peak estimate remains
+visible during the current attacker contact, so later cycles do not inflate
+or continually change the number. The window is deliberately conservative:
+
+| Neutralizer size | Typical base cycle | Observation window |
+| --- | ---: | ---: |
+| Small | 6 s | 5 s |
+| Medium | 12 s | 10 s |
+| Heavy | 24 s | 20 s |
+
+Cycle reference: https://wiki.eveuniversity.org/Capacitor_warfare. Exact cycle
+length can vary with heat, bonuses and modified modules, so the count is an
+estimate of the observed peak, not a confirmed fit or real-time active count.
+Widely staggered activations may be undercounted. No estimate is given for an
+unknown-size neutralizer, nosferatu, outgoing or ambiguous-direction energy
+effect. Counts reset when a different hull is observed, an attacker expires,
+or a new log is selected. Localized names use the existing SDE catalog and
+recognized size terminology. No additional event history is displayed or saved.
+
+## Click-through overlay (0.6.6)
+
+In overlay mode, native mouse hit testing is disabled when the global shortcut
+is successfully registered or available through the running shortcut owner. Clicks and mouse-wheel input go to the window
+behind the overlay, regardless of the chosen background transparency. Press
+**Ctrl+Shift+0** to restore normal mouse input, the title bar and settings.
+After the seven-second edit inactivity timer, click-through is reenabled.
+
+If global registration fails (for example on native Wayland or because the
+shortcut is taken), the overlay stays mouse-interactive so it can always be
+reopened using a double-click or the focused shortcut. When click-through is
+active, double-clicks and scrolling are received by the underlying app, not
+EVE Weapon Intel. The app remains available in the OS application switcher.
+Actual hit-testing support depends on the native window manager.
+
+## Overlay mode (0.6.5)
+
+- On startup the normal decorated window opens in edit mode, so a log can be
+  selected. After seven seconds without editing activity, the title bar and
+  toolbar disappear. Only the combat monitor remains, always on top where the
+  window manager allows it. The overlay passes mouse input through when a
+  global shortcut is registered (see above).
+- Press **Ctrl+Shift+0** to restore the normal title bar, controls, movement
+  and resizing. The visible counter in the center of the application window
+  shows 7, 6, 5, ..., 1. Changing a setting, moving/resizing, choosing a log,
+  or actively manipulating a control restarts the full seven seconds. New
+  combat entries and ordinary mouse hover do not restart it.
+- The global shortcut is registered on Windows, macOS and Linux X11. Native
+  Wayland does not support this backend's global shortcut or absolute window
+  positioning. If the shortcut is unavailable or conflicts with another app,
+  focus the overlay and use the same shortcut, or double-click it. Use the
+  zero key in the top number row, not the numeric keypad.
+- The saved Always on top checkbox controls edit mode; overlay mode requests
+  always-on-top regardless. The existing settings (size, position, transparency,
+  etc.) retain their debounced persistence. Switch modes without reopening or
+  replaying the log. To close the app, enter edit mode and use its close button.
+  The native compositor may constrain positioning, focus and window levels.
 
 ## Adjustable transparency (0.6.4)
 
 The percentage slider immediately to the right of **Semi-transparent** sets
-background transparency from 0% (opaque) to 90% (most transparent). Text,
+background transparency from 0% (opaque) to 100% (fully transparent, since
+0.6.7). Text,
 controls and card outlines remain readable and are not faded. The checkbox
 switches transparency on or off; its slider is disabled while the mode is off,
 but the chosen percentage is retained. The toolbar wraps the checkbox and
-slider together when the overlay is narrowed.
+slider together when the overlay is narrowed. At 100%, the click-through
+overlay paints no background. On Windows only, the interactive edit/fallback
+window uses one alpha unit (1/255) to retain native hit testing.
 
 The percentage is saved with the other settings, 350 ms after the last change,
 and on normal close if a change is still pending. Older settings files use
@@ -231,7 +403,7 @@ requests, version tags, and manual dispatch from **Actions → Build and release
    Windows x64, macOS ARM64, and Linux x64.
 3. Package the GUI and CLI for each target, then upload the packages as Actions
    artifacts (14-day retention).
-4. On a pushed version tag such as `v0.6.4`, publish a GitHub Release only after
+4. On a pushed version tag such as `v0.6.12`, publish a GitHub Release only after
    all platform builds succeed. The tag must match the Cargo package version.
    Release assets include the three independent archives and SHA-256 checksums.
 
@@ -260,6 +432,12 @@ src/lib.rs                  Combat log parser and parser tests
 src/locale.rs               Localized phrase and terminology adapters
 src/encoding.rs             UTF-8 and UTF-16 decoding
 src/type_catalog.rs         Offline names and hull lookup
+src/overlay.rs              Seven-second edit inactivity clock
+src/hotkey.rs               Global desktop shortcut and local multi-instance relay
+src/profiles.rs             Default and per-character settings
+src/log_discovery.rs        Background character-specific log discovery
+src/neutralizer.rs          Timestamp-based neutralizer count estimates
+src/damage.rs               Encounter damage totals and inactivity reset
 data/type_catalog.json      Generated or empty fallback catalog
 src/bin/                    Optional CLI
 tests/fixtures/             Anonymized log samples

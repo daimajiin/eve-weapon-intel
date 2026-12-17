@@ -1,7 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod damage;
 mod fonts;
+mod hotkey;
+mod profiles;
+mod log_discovery;
+mod neutralizer;
+mod overlay;
 mod ui_layout;
 
 const ICON_EDGE: u32 = 128;
@@ -17,7 +23,24 @@ fn window_icon() -> eframe::egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
-    let settings = app::AppSettings::load();
+    let launch_ms = damage::utc_now_millis();
+    let character = match profiles::parse_launch_args(std::env::args().skip(1)) {
+        Ok(profiles::LaunchArgs::Run(character)) => character,
+        Ok(profiles::LaunchArgs::Help) => {
+            println!("Usage: eve-weapon-intel [--character] [\"Character Name\"]");
+            return Ok(());
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
+    let store = profiles::SettingsStore::system(character);
+    let settings = store.load();
+    let title = store.character().map_or_else(
+        || "EVE Weapon Intel".to_owned(),
+        |character| format!("EVE Weapon Intel — {character}"),
+    );
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size(settings.window_size)
@@ -37,12 +60,14 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "EVE Weapon Intel",
+        &title,
         options,
         Box::new(move |cc| {
             fonts::install(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(eframe::egui::Visuals::dark());
-            Ok(Box::new(app::EveLogApp::new(settings)))
+            let mut app = app::EveLogApp::new_with_store(settings, store, launch_ms);
+            app.enable_global_shortcut();
+            Ok(Box::new(app))
         }),
     )
 }

@@ -1,7 +1,14 @@
 use eframe::egui::{self, Color32, RichText};
 use crate::ui_layout::{normalize_window_size, scaled_style, UiDensity, DEFAULT_WINDOW_SIZE};
-use eve_log_parser::{parse_reader, canonical_type_name, is_ship_name, locale, encoding::LogEncoding, Direction, ParseReport, ParsedEvent, Perspective, WarpAction};
-use std::collections::HashMap;
+use crate::hotkey::{local_shortcut_pressed, SharedShortcut};
+use crate::overlay::OverlayMode;
+use crate::profiles::{same_character, SettingsStore};
+use crate::log_discovery::{is_newer_than, read_header, LogDiscovery};
+use crate::damage::{DamageSession, DamageSource, utc_now_millis,
+    DEFAULT_DAMAGE_RESET_SECS, MIN_DAMAGE_RESET_SECS, MAX_DAMAGE_RESET_SECS};
+use crate::neutralizer::{NeutralizerCounter, observation_window_ms, timestamp_millis};
+use eve_log_parser::{parse_reader, canonical_type_name, is_ship_name, locale, encoding::LogEncoding, Direction, EnergyAction, ParseReport, ParsedEvent, Perspective, WarpAction};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -11,7 +18,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(300);
 const RECENT_BRIGHT_SECS: u64 = 15;
 const RECENT_ACTIVE_SECS: u64 = 60;
 const DEFAULT_TRANSPARENCY_PERCENT: u8 = 28;
-const MAX_TRANSPARENCY_PERCENT: u8 = 90;
+const MAX_TRANSPARENCY_PERCENT: u8 = 100;
 
 // Percent describes transparency (0 is opaque), not opacity.
 // A default of 28% reproduces the previous background alpha of 184.
@@ -27,10 +34,14 @@ fn background_alpha(enabled: bool, transparency_percent: u8) -> u8 {
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub sort_by_damage: bool,
+    pub log_directory: Option<PathBuf>,
     pub always_on_top: bool,
     pub semi_transparent: bool,
     pub transparency_percent: u8,
     pub stale_window_minutes: f32,
+    #[serde(alias = "damage_window_seconds")]
+    pub damage_reset_seconds: u64,
     pub window_position: Option<[f32; 2]>,
     pub window_size: [f32; 2],
 }
@@ -38,10 +49,13 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            sort_by_damage: false,
+            log_directory: None,
             always_on_top: false,
             semi_transparent: false,
             transparency_percent: DEFAULT_TRANSPARENCY_PERCENT,
             stale_window_minutes: 5.0,
+            damage_reset_seconds: DEFAULT_DAMAGE_RESET_SECS,
             window_position: None,
             window_size: DEFAULT_WINDOW_SIZE,
         }
@@ -49,37 +63,12 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
-    pub fn load() -> Self {
-        let Some(path) = settings_path() else {
-            return Self::default();
-        };
-
-        std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
-            .unwrap_or_default()
-            .normalized()
-    }
-
-    pub fn save(&self) -> std::io::Result<()> {
-        let Some(path) = settings_path() else {
-            return Ok(());
-        };
-
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let contents = serde_json::to_vec_pretty(self)
-            .map_err(std::io::Error::other)?;
-        std::fs::write(path, contents)
-    }
-
-    fn normalized(mut self) -> Self {
+    pub(crate) fn normalized(mut self) -> Self {
         if !self.stale_window_minutes.is_finite() {
             self.stale_window_minutes = 5.0;
         }
         self.stale_window_minutes = self.stale_window_minutes.clamp(1.0, 15.0);
+        self.damage_reset_seconds = self.damage_reset_seconds.clamp(MIN_DAMAGE_RESET_SECS, MAX_DAMAGE_RESET_SECS);
         self.transparency_percent = self.transparency_percent.min(MAX_TRANSPARENCY_PERCENT);
 
         self.window_size = normalize_window_size(self.window_size);
@@ -92,11 +81,6 @@ impl AppSettings {
 
         self
     }
-}
-
-fn settings_path() -> Option<std::path::PathBuf> {
-    directories::ProjectDirs::from("com", "eveweaponintel", "EVE Weapon Intel")
-        .map(|directories| directories.config_dir().join("settings.json"))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -127,6 +111,36 @@ struct ThreatItem {
     class_name: String,
     note: Option<String>,
     kind: ThreatItemKind,
+    neutralizer: Option<NeutralizerCounter>,
+}
+
+fn module_key(name: &str) -> String {
+    canonical_type_name(name).unwrap_or(name).trim().to_lowercase()
+}
+
+impl ThreatItem {
+    fn same_item(&self, other: &Self) -> bool {
+        self.kind == other.kind && module_key(&self.name) == module_key(&other.name)
+    }
+
+    fn merge_details(&mut self, other: Self) {
+        if self.class_name.is_empty() { self.class_name = other.class_name; }
+        if self.note.is_none() { self.note = other.note; }
+        if self.neutralizer.is_none() { self.neutralizer = other.neutralizer; }
+    }
+
+    fn display_name(&self) -> String {
+        match self.neutralizer.as_ref().and_then(NeutralizerCounter::estimated_count) {
+            Some(count) => format!("≈{count}× {}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct NeutralizerActivation {
+    module_key: String,
+    timestamp_ms: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -148,15 +162,8 @@ impl AttackerSummary {
     }
 
     fn add_item(&mut self, item: ThreatItem) {
-        if let Some(existing) = self.items.iter_mut().find(|existing| {
-            existing.kind == item.kind && existing.name.eq_ignore_ascii_case(&item.name)
-        }) {
-            if existing.class_name.is_empty() {
-                existing.class_name = item.class_name;
-            }
-            if existing.note.is_none() {
-                existing.note = item.note;
-            }
+        if let Some(existing) = self.items.iter_mut().find(|existing| existing.same_item(&item)) {
+            existing.merge_details(item);
         } else {
             self.items.push(item);
         }
@@ -167,6 +174,26 @@ impl AttackerSummary {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
     }
+
+    fn record_neutralizers(&mut self, mut activations: Vec<NeutralizerActivation>) {
+        // A read batch can include many cycles. Retain all activation times
+        // until they reach the live counter, including equal timestamps.
+        activations.sort_by_key(|event| event.timestamp_ms);
+        for activation in activations {
+            if let Some(tracker) = self.items.iter_mut()
+                .find(|item| item.kind == ThreatItemKind::Module && module_key(&item.name) == activation.module_key)
+                .and_then(|item| item.neutralizer.as_mut())
+            {
+                tracker.observe(activation.timestamp_ms);
+            }
+        }
+    }
+}
+
+struct DamageHit {
+    ship: Option<String>,
+    timestamp_ms: i64,
+    amount: f64,
 }
 
 #[derive(Default)]
@@ -175,6 +202,9 @@ struct AttackerAccumulator {
     pilot: String,
     ship: Option<String>,
     items: Vec<ThreatItem>,
+    neut_activations: Vec<NeutralizerActivation>,
+    damage_hits: Vec<DamageHit>,
+    ship_changed: bool,
 }
 
 impl AttackerAccumulator {
@@ -188,17 +218,23 @@ impl AttackerAccumulator {
     }
 
     fn add_item(&mut self, item: ThreatItem) {
-        if let Some(existing) = self.items.iter_mut().find(|existing| {
-            existing.kind == item.kind && existing.name.eq_ignore_ascii_case(&item.name)
-        }) {
-            if existing.class_name.is_empty() {
-                existing.class_name = item.class_name;
-            }
-            if existing.note.is_none() {
-                existing.note = item.note;
-            }
+        if let Some(existing) = self.items.iter_mut().find(|existing| existing.same_item(&item)) {
+            existing.merge_details(item);
         } else {
             self.items.push(item);
+        }
+    }
+
+    fn observe_ship(&mut self, ship: Option<String>) {
+        if let Some(ship) = ship {
+            if self.ship.as_ref().is_some_and(|old| old.to_lowercase() != ship.to_lowercase()) {
+                // A new hull is a new fit, even if the same pilot changes
+                // ships within a single file-read batch.
+                self.items.clear();
+                self.neut_activations.clear();
+                self.ship_changed = true;
+            }
+            self.ship = Some(ship);
         }
     }
 
@@ -210,14 +246,16 @@ impl AttackerAccumulator {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
 
-        AttackerSummary {
+        let mut summary = AttackerSummary {
             key: self.key,
             pilot: self.pilot,
             ship: self.ship,
             last_seen: now,
             priority_order: 0,
             items,
-        }
+        };
+        summary.record_neutralizers(self.neut_activations);
+        summary
     }
 }
 
@@ -229,25 +267,36 @@ struct LogTail {
     listener: Option<String>,
     skip_initial_byte: bool,
     encoding_pending: bool,
+    expected_character: Option<String>,
 }
 
 impl LogTail {
     fn open_at_end(path: PathBuf) -> io::Result<Self> {
+        Self::open(path, None, None)
+    }
+
+    fn open(path: PathBuf, expected_character: Option<&str>, replay_since_ms: Option<i64>) -> io::Result<Self> {
         let mut file = File::open(&path)?;
-        // Inspect only the header for encoding and listener; never replay combat.
-        let mut prefix = vec![0u8; 2048];
-        let count = file.read(&mut prefix)?;
-        prefix.truncate(count);
-        let encoding = LogEncoding::detect(&prefix);
-        let listener = encoding.decode(&prefix).lines()
-            .take_while(|line| !line.trim_start().starts_with('['))
-            .find_map(|line| {
-                let plain = eve_log_parser::strip_markup(line);
-                locale_header_listener(&plain)
-            });
-        let offset = file.seek(SeekFrom::End(0))?;
+        let header = read_header(&mut file)?;
+        if let Some(expected) = expected_character {
+            if !header.listener.as_deref().is_some_and(|listener| same_character(listener, expected)) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Gamelog listener does not match the character profile"));
+            }
+        }
+        let end = file.seek(SeekFrom::End(0))?;
+        // Never replay pre-launch combat. For a newly created session with a
+        // confirmed post-launch timestamp, read its initial volleys too: they
+        // may have arrived during the 15-second discovery interval.
+        let replay_new_session = replay_since_ms.is_some_and(|launch|
+            header.started_ms.is_some_and(|started| started >= launch));
+        let offset = if replay_new_session { 0 } else { end };
+        let encoding = header.encoding;
         let skip_initial_byte = encoding != LogEncoding::Utf8 && offset % 2 != 0;
-        Ok(Self { path, offset, pending: Vec::new(), encoding, listener, skip_initial_byte, encoding_pending: offset == 0 })
+        Ok(Self {
+            path, offset, pending: Vec::new(), encoding, listener: header.listener,
+            skip_initial_byte, encoding_pending: end == 0,
+            expected_character: expected_character.map(str::to_owned),
+        })
     }
 
     fn read_new_complete_lines(&mut self) -> io::Result<Option<String>> {
@@ -257,7 +306,7 @@ impl LogTail {
         // If EVE truncates/recreates the file, start at its new end rather
         // than replaying anything already present in the replacement file.
         if current_len < self.offset {
-            let replacement = Self::open_at_end(self.path.clone())?;
+            let replacement = Self::open(self.path.clone(), self.expected_character.as_deref(), None)?;
             *self = replacement;
             return Ok(None);
         }
@@ -297,13 +346,17 @@ impl LogTail {
     }
 }
 
-fn locale_header_listener(line: &str) -> Option<String> {
-    eve_log_parser::locale::listener_header(line).map(str::to_owned)
-}
-
 pub struct EveLogApp {
+    settings_store: SettingsStore,
+    log_directory: Option<PathBuf>,
+    sort_by_damage: bool,
+    discovery: LogDiscovery,
+    monitored_paths: HashSet<PathBuf>,
+    launch_ms: i64,
     tail: Option<LogTail>,
     attackers: Vec<AttackerSummary>,
+    damage_session: DamageSession,
+    damage_reset_seconds: u64,
     error: Option<String>,
     stale_window_minutes: f32,
     always_on_top: bool,
@@ -314,6 +367,9 @@ pub struct EveLogApp {
     waiting_for_new_lines: bool,
     unrecognized_recent: bool,
     apply_startup_window_settings: bool,
+    overlay_mode: OverlayMode,
+    global_shortcut: Option<SharedShortcut>,
+    geometry_settle_until: Option<Instant>,
     window_position: Option<[f32; 2]>,
     window_size: [f32; 2],
     last_observed_geometry: Option<WindowGeometry>,
@@ -332,10 +388,22 @@ impl Default for EveLogApp {
 
 impl EveLogApp {
     pub fn new(settings: AppSettings) -> Self {
+        Self::new_with_store(settings, SettingsStore::disabled(), utc_now_millis())
+    }
+
+    pub fn new_with_store(settings: AppSettings, settings_store: SettingsStore, launch_ms: i64) -> Self {
         let settings = settings.normalized();
         Self {
+            settings_store,
+            log_directory: settings.log_directory,
+            sort_by_damage: settings.sort_by_damage,
+            discovery: LogDiscovery::default(),
+            monitored_paths: HashSet::new(),
+            launch_ms,
             tail: None,
             attackers: Vec::new(),
+            damage_session: DamageSession::default(),
+            damage_reset_seconds: settings.damage_reset_seconds,
             error: None,
             stale_window_minutes: settings.stale_window_minutes,
             always_on_top: settings.always_on_top,
@@ -346,6 +414,9 @@ impl EveLogApp {
             waiting_for_new_lines: false,
             unrecognized_recent: false,
             apply_startup_window_settings: true,
+            overlay_mode: OverlayMode::editing(Instant::now()),
+            global_shortcut: None,
+            geometry_settle_until: None,
             window_position: settings.window_position,
             window_size: settings.window_size,
             last_observed_geometry: None,
@@ -357,12 +428,103 @@ impl EveLogApp {
         }
     }
 
+    /// Called only by the native app creator, on the window event-loop thread.
+    pub fn enable_global_shortcut(&mut self) {
+        self.global_shortcut = Some(SharedShortcut::new());
+    }
+
+    fn global_shortcut_available(&self) -> bool {
+        self.global_shortcut.as_ref().is_some_and(SharedShortcut::is_available)
+    }
+
+    fn apply_window_level(&self, ctx: &egui::Context) {
+        // Overlay is always floating; the saved toggle governs edit mode.
+        let level = if !self.overlay_mode.is_editing() || self.always_on_top {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+    }
+
+    fn apply_window_mode(&mut self, ctx: &egui::Context) {
+        let editing = self.overlay_mode.is_editing();
+        // Restore native mouse input before restoring the title bar or
+        // requesting focus. The hotkey still works when mouse input is off.
+        if editing {
+            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(false));
+        }
+        let geometry = self.last_observed_geometry.unwrap_or(WindowGeometry {
+            position: self.window_position,
+            size: self.window_size,
+        });
+        // Decorations may alter native frame metrics. Reapply the same client
+        // size and outer position rather than allowing repeated switches to
+        // progressively resize or move the window. Wayland may ignore position.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(editing));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(geometry.size[0], geometry.size[1])));
+        if let Some([x, y]) = geometry.position {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+        }
+        if !editing {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        self.apply_window_level(ctx);
+        if !editing {
+            // Apply after decoration/resizability changes. Native hit testing,
+            // not background alpha or synthetic clicks, lets clicks and wheel
+            // events reach the application underneath this overlay.
+            let passthrough = self.overlay_mode.mouse_passthrough(self.global_shortcut_available());
+            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(passthrough));
+        }
+        self.geometry_settle_until = Some(Instant::now() + Duration::from_millis(300));
+        ctx.request_repaint();
+    }
+
+    fn handle_edit_shortcut(&mut self, ctx: &egui::Context) {
+        let was_available = self.global_shortcut_available();
+        let global_pressed = self.global_shortcut.as_mut().is_some_and(|shortcut| shortcut.poll(Instant::now()));
+        let available = self.global_shortcut_available();
+        if was_available != available && !self.overlay_mode.is_editing() {
+            // Recover mouse input if the shortcut owner disappears; enable
+            // passthrough again once another owner confirms availability.
+            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(
+                self.overlay_mode.mouse_passthrough(available)
+            ));
+            ctx.request_repaint();
+        }
+        let local_pressed = ctx.input(|input| input.events.iter().any(local_shortcut_pressed));
+        // Double-click remains a fallback when registration failed or the
+        // platform does not honor mouse passthrough. If native passthrough is
+        // active, this overlay receives no click and the global shortcut opens it.
+        let double_clicked = !self.overlay_mode.is_editing() && ctx.input(|input| {
+            input.pointer.button_double_clicked(egui::PointerButton::Primary)
+        });
+        if global_pressed || local_pressed || double_clicked {
+            let switched = self.overlay_mode.open_settings(Instant::now());
+            if switched {
+                self.apply_window_mode(ctx);
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
+        }
+    }
+
     fn current_settings(&self) -> AppSettings {
         AppSettings {
+            sort_by_damage: self.sort_by_damage,
+            log_directory: self.log_directory.clone(),
             always_on_top: self.always_on_top,
             semi_transparent: self.semi_transparent,
             transparency_percent: self.transparency_percent,
             stale_window_minutes: self.stale_window_minutes,
+            damage_reset_seconds: self.damage_reset_seconds,
             window_position: self.window_position,
             window_size: self.window_size,
         }
@@ -370,13 +532,27 @@ impl EveLogApp {
 
     fn save_settings_now(&mut self) {
         self.settings_dirty_since = None;
-        if let Err(error) = self.current_settings().save() {
+        if let Err(error) = self.settings_store.save(&self.current_settings()) {
             eprintln!("Could not save EVE Weapon Intel settings: {error}");
         }
     }
 
     fn background_alpha(&self) -> u8 {
         background_alpha(self.semi_transparent, self.transparency_percent)
+    }
+
+    fn panel_alpha(&self) -> u8 {
+        let alpha = self.background_alpha();
+        if cfg!(target_os = "windows")
+            && (self.overlay_mode.is_editing() || !self.global_shortcut_available())
+        {
+            // Preserve a hit-test surface on Windows layered windows while
+            // editing or when double-click is the only recovery mechanism.
+            // Fully transparent, click-through overlays still use alpha 0.
+            alpha.max(1)
+        } else {
+            alpha
+        }
     }
 
     fn draw_transparency_controls(
@@ -389,6 +565,7 @@ impl EveLogApp {
             let label = if density.compact { "Transparent" } else { "Semi-transparent" };
             if ui.checkbox(&mut self.semi_transparent, label)
                 .on_hover_text("Semi-transparent window").changed() {
+                self.overlay_mode.activity(Instant::now());
                 self.save_settings_now();
                 ctx.request_repaint();
             }
@@ -399,7 +576,7 @@ impl EveLogApp {
                 0..=MAX_TRANSPARENCY_PERCENT,
             ).suffix("%");
             let response = ui.add_enabled(self.semi_transparent, slider)
-                .on_hover_text("Background transparency: 0% opaque, 90% most transparent");
+                .on_hover_text("Background transparency: 0% opaque, 100% fully transparent");
             if response.changed() {
                 self.mark_settings_dirty();
                 ctx.request_repaint();
@@ -408,10 +585,19 @@ impl EveLogApp {
     }
 
     fn mark_settings_dirty(&mut self) {
-        self.settings_dirty_since = Some(Instant::now());
+        let now = Instant::now();
+        self.settings_dirty_since = Some(now);
+        self.overlay_mode.activity(now);
     }
 
     fn track_window_geometry(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        // Ignore transient native rectangles during a decoration change. Once
+        // settled, any real user movement or resize is still detected.
+        if self.geometry_settle_until.is_some_and(|until| now < until) {
+            return;
+        }
+        self.geometry_settle_until = None;
         let (outer_rect, inner_rect) =
             ctx.input(|input| (input.viewport().outer_rect, input.viewport().inner_rect));
 
@@ -426,14 +612,7 @@ impl EveLogApp {
             .map(|rect| [rect.min.x, rect.min.y])
             .filter(|value| value.iter().all(|coordinate| coordinate.is_finite()));
         let geometry = WindowGeometry { position, size };
-
-        if let Some(previous) = self.last_observed_geometry {
-            if !geometry_approximately_equal(geometry, previous) {
-                self.pending_geometry = Some(geometry);
-                self.geometry_dirty_since = Some(Instant::now());
-            }
-        }
-        self.last_observed_geometry = Some(geometry);
+        self.observe_window_geometry(geometry, now);
 
         if self
             .geometry_dirty_since
@@ -445,6 +624,28 @@ impl EveLogApp {
                 self.geometry_dirty_since = None;
                 self.save_settings_now();
             }
+        }
+    }
+
+    fn observe_window_geometry(&mut self, mut geometry: WindowGeometry, now: Instant) {
+        if let Some(previous) = self.last_observed_geometry {
+            // Some window systems temporarily omit the position. Keep the
+            // last known location instead of invalidating the move baseline.
+            geometry.position = geometry.position.or(previous.position);
+            if !geometry_approximately_equal(geometry, previous) {
+                self.pending_geometry = Some(geometry);
+                self.geometry_dirty_since = Some(now);
+                self.overlay_mode.activity(now);
+                self.last_observed_geometry = Some(geometry);
+            } else if previous.position.is_none() && geometry.position.is_some() {
+                // A position may first become available after window creation.
+                self.last_observed_geometry = Some(WindowGeometry {
+                    position: geometry.position,
+                    size: previous.size,
+                });
+            }
+        } else {
+            self.last_observed_geometry = Some(geometry);
         }
     }
 
@@ -479,33 +680,95 @@ impl EveLogApp {
     }
 
     fn choose_log(&mut self) {
-        let selected = rfd::FileDialog::new()
+        self.overlay_mode.activity(Instant::now());
+        let mut dialog = rfd::FileDialog::new()
             .set_title("Select the active EVE Online Gamelog")
-            .add_filter("EVE Gamelog", &["txt", "log"])
-            .pick_file();
-
-        if let Some(path) = selected {
-            self.start_monitoring(path);
+            .add_filter("EVE Gamelog", &["txt", "log"]);
+        if let Some(directory) = &self.log_directory {
+            dialog = dialog.set_directory(directory.clone());
         }
+        if let Some(path) = dialog.pick_file() {
+            self.select_log_file(path);
+        }
+        // Native file dialogs block the UI; do not time out while choosing
+        // a log, even if the user spends several minutes in the dialog.
+        self.overlay_mode.activity(Instant::now());
     }
 
-    fn start_monitoring(&mut self, path: PathBuf) {
+    fn select_log_file(&mut self, path: PathBuf) {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if let Some(directory) = path.parent().map(std::path::Path::to_path_buf) {
+            let directory_changed = self.log_directory.as_ref() != Some(&directory);
+            if directory_changed {
+                self.log_directory = Some(directory);
+                self.save_settings_now();
+            }
+            if self.settings_store.character().is_some() {
+                // In a named profile any selected Gamelog sets the search
+                // directory. The actual monitored file must match this pilot.
+                if directory_changed {
+                    self.clear_monitoring();
+                }
+                self.error = None;
+                self.discovery.reset();
+                self.poll_discovery();
+                return;
+            }
+        }
+        self.start_monitoring(path);
+    }
+
+    fn clear_monitoring(&mut self) {
+        self.tail = None;
         self.attackers.clear();
+        self.damage_session.clear();
         self.next_priority_order = 0;
         self.error = None;
         self.waiting_for_new_lines = true;
         self.unrecognized_recent = false;
+    }
 
-        match LogTail::open_at_end(path.clone()) {
-            Ok(tail) => {
-                self.tail = Some(tail);
-                self.last_poll = Instant::now();
-            }
+    fn install_tail(&mut self, tail: LogTail) {
+        self.clear_monitoring();
+        self.monitored_paths.insert(tail.path.clone());
+        self.tail = Some(tail);
+        self.last_poll = Instant::now();
+    }
+
+    fn start_monitoring(&mut self, path: PathBuf) {
+        match LogTail::open_at_end(path) {
+            Ok(tail) => self.install_tail(tail),
             Err(error) => {
-                self.tail = None;
+                self.clear_monitoring();
                 self.waiting_for_new_lines = false;
                 self.error = Some(format!("Could not open log: {error}"));
             }
+        }
+    }
+
+    fn poll_discovery(&mut self) {
+        let (Some(directory), Some(character)) = (&self.log_directory, self.settings_store.character()) else {
+            return;
+        };
+        let current = self.tail.as_ref().map(|tail| tail.path.as_path());
+        let result = self.discovery.poll(Instant::now(), directory, character, current);
+        match result {
+            Some(Ok(Some(path))) => {
+                if self.tail.as_ref().is_some_and(|tail|
+                    tail.path == path || !is_newer_than(&path, &tail.path)) {
+                    return;
+                }
+                let replay_since = (!self.monitored_paths.contains(&path)).then_some(self.launch_ms);
+                match LogTail::open(path, Some(character), replay_since) {
+                    Ok(tail) => self.install_tail(tail),
+                    Err(error) if self.tail.is_none() => self.error = Some(format!("Could not open character log: {error}")),
+                    Err(error) => eprintln!("Could not switch character log: {error}"),
+                }
+            }
+            Some(Ok(None)) if self.tail.is_none() => self.error = None,
+            Some(Err(error)) if self.tail.is_none() => self.error = Some(format!("Could not search log directory: {error}")),
+            Some(Err(error)) => eprintln!("Could not search log directory: {error}"),
+            _ => {}
         }
     }
 
@@ -514,8 +777,8 @@ impl EveLogApp {
             return;
         }
         self.last_poll = Instant::now();
-
         if self.tail.is_none() {
+            self.damage_session.expire(utc_now_millis(), self.damage_reset_seconds);
             self.expire_old_attackers();
             return;
         }
@@ -555,22 +818,49 @@ impl EveLogApp {
             }
         }
 
+        self.damage_session.expire(utc_now_millis(), self.damage_reset_seconds);
         self.expire_old_attackers();
     }
 
     fn apply_new_events(&mut self, report: &ParseReport) {
+        self.apply_new_events_at(report, utc_now_millis());
+    }
+
+    fn apply_new_events_at(&mut self, report: &ParseReport, now_ms: i64) {
+        self.expire_old_attackers();
+        let now = Instant::now();
         let mut updates = build_attacker_updates(report);
         // Keep new attackers deterministic when several first appear in one read batch.
         updates.sort_by(|a, b| a.pilot.to_lowercase().cmp(&b.pilot.to_lowercase()));
 
-        for mut update in updates {
+        // The card list groups and sorts by pilot. Damage events must instead
+        // be processed in global chronological order to detect silent gaps
+        // correctly, even when several encounters arrive in one read batch.
+        let mut damage_hits = Vec::new();
+        for update in updates {
+            let previous = self.attackers.iter().find(|item| item.key == update.key);
+            let previous_ship = previous.and_then(|item| item.ship.as_deref());
+            // Complete a pilot-only identity when a later notification names
+            // the hull. Never transfer damage from a different known hull.
+            if previous.is_some() && previous_ship.is_none() && !update.ship_changed {
+                if let Some(ship) = update.ship.as_deref() {
+                    self.damage_session.resolve_unknown_ship(&update.key, ship);
+                }
+            }
+            for hit in &update.damage_hits {
+                let ship = hit.ship.as_deref().or(previous_ship);
+                damage_hits.push((hit.timestamp_ms, DamageSource::new(&update.key, ship), hit.amount));
+            }
             if let Some(index) = self.attackers.iter().position(|item| item.key == update.key) {
                 let old_bucket = activity_bucket(self.attackers[index].last_seen.elapsed().as_secs());
                 let should_promote = old_bucket > 0;
 
-                self.attackers[index].last_seen = update.last_seen;
+                self.attackers[index].last_seen = now;
+                if update.ship_changed {
+                    self.attackers[index].items.clear();
+                }
                 if let Some(ship) = update.ship {
-                    if self.attackers[index].ship.as_ref().is_some_and(|old| old != &ship) {
+                    if self.attackers[index].ship.as_ref().is_some_and(|old| old.to_lowercase() != ship.to_lowercase()) {
                         self.attackers[index].items.clear();
                     }
                     self.attackers[index].ship = Some(ship);
@@ -578,6 +868,7 @@ impl EveLogApp {
                 for item in update.items {
                     self.attackers[index].add_item(item);
                 }
+                self.attackers[index].record_neutralizers(update.neut_activations);
 
                 // An attacker moves forward only when it re-enters the brightest activity tier.
                 // Repeated hits while already in that tier do not change its relative position.
@@ -587,11 +878,17 @@ impl EveLogApp {
                 }
             } else {
                 self.next_priority_order = self.next_priority_order.saturating_add(1);
-                update.priority_order = self.next_priority_order;
-                self.attackers.push(update);
+                let mut summary = update.into_summary(now);
+                summary.priority_order = self.next_priority_order;
+                self.attackers.push(summary);
             }
         }
 
+        damage_hits.sort_by_key(|hit| hit.0);
+        for (timestamp_ms, source, amount) in damage_hits {
+            self.damage_session.record(now_ms, timestamp_ms, source, amount, self.damage_reset_seconds);
+        }
+        self.damage_session.expire(now_ms, self.damage_reset_seconds);
         sort_attackers_by_activity(&mut self.attackers);
     }
 
@@ -606,10 +903,21 @@ impl EveLogApp {
 
     fn visible_attackers(&self) -> Vec<&AttackerSummary> {
         let expiry = Duration::from_secs((self.stale_window_minutes * 60.0).round() as u64);
-        self.attackers
+        let mut visible: Vec<_> = self.attackers
             .iter()
             .filter(|attacker| attacker.last_seen.elapsed() <= expiry)
-            .collect()
+            .collect();
+        if self.sort_by_damage {
+            // All shares have the same denominator. Sorting by exact HP is
+            // equivalent to sorting by unrounded percentages. Stable sorting
+            // preserves activity/priority order for equal damage amounts.
+            visible.sort_by(|a, b| {
+                let amount = |attacker: &AttackerSummary| self.damage_session.amount(
+                    &DamageSource::new(&attacker.key, attacker.ship.as_deref()));
+                amount(b).total_cmp(&amount(a))
+            });
+        }
+        visible
     }
 }
 
@@ -627,74 +935,90 @@ fn geometry_approximately_equal(a: WindowGeometry, b: WindowGeometry) -> bool {
 impl eframe::App for EveLogApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_log();
+        self.poll_discovery();
         self.track_window_geometry(ctx);
+        self.handle_edit_shortcut(ctx);
         self.flush_debounced_settings();
         let density = self.update_ui_density(ctx);
 
         if self.apply_startup_window_settings {
-            let level = if self.always_on_top {
-                egui::WindowLevel::AlwaysOnTop
-            } else {
-                egui::WindowLevel::Normal
-            };
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(false));
+            self.apply_window_level(ctx);
             self.apply_startup_window_settings = false;
         }
 
-        let panel_alpha = self.background_alpha();
-        let panel_fill = Color32::from_rgba_unmultiplied(3, 3, 5, panel_alpha);
+        if self.overlay_mode.is_editing() {
+            let panel_alpha = self.panel_alpha();
+            let panel_fill = Color32::from_rgba_unmultiplied(3, 3, 5, panel_alpha);
 
-        egui::TopBottomPanel::top("controls")
-            .frame(egui::Frame::default().fill(panel_fill).inner_margin(density.margin(2.0)))
-            .show(ctx, |ui| {
-                if density.compact {
-                    ui.spacing_mut().slider_width = density.points(64.0).max(36.0);
-                }
-                // At small widths use an explicit extra row, rather than
-                // letting the checkbox/slider pair overflow the wrapped row.
-                let transparency_fits_inline = ui.available_width() >= density.points(610.0);
-                ui.horizontal_wrapped(|ui| {
-                    let open_label = if density.compact { "Open" } else { "Open log" };
-                    if ui.button(open_label).on_hover_text("Select active Gamelog").clicked() {
-                        self.choose_log();
+            egui::TopBottomPanel::top("controls")
+                .frame(egui::Frame::default().fill(panel_fill).inner_margin(density.margin(2.0)))
+                .show(ctx, |ui| {
+                    if density.compact {
+                        ui.spacing_mut().slider_width = density.points(64.0).max(36.0);
                     }
+                    // At small widths use an explicit extra row, rather than
+                    // letting the checkbox/slider pair overflow the wrapped row.
+                    let transparency_fits_inline = ui.available_width() >= density.points(950.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let open_label = if density.compact { "Open" } else { "Open log" };
+                        if ui.button(open_label).on_hover_text("Select active Gamelog").clicked() {
+                            self.choose_log();
+                        }
 
-                    let slider = egui::Slider::new(&mut self.stale_window_minutes, 1.0..=15.0);
-                    let slider = if density.compact {
-                        slider.text("Hide").suffix("m")
-                    } else {
-                        slider.text("Hide (min)")
-                    };
-                    let slider_response = ui.add_sized(
-                        [density.points(if density.compact { 105.0 } else { 142.0 }), density.points(20.0).max(12.0)],
-                        slider,
-                    ).on_hover_text("Hide attackers after this many minutes");
-                    if slider_response.changed() {
-                        self.mark_settings_dirty();
-                    }
-
-                    let top_label = if density.compact { "On top" } else { "Always on top" };
-                    if ui.checkbox(&mut self.always_on_top, top_label)
-                        .on_hover_text("Always on top").changed() {
-                        let level = if self.always_on_top {
-                            egui::WindowLevel::AlwaysOnTop
+                        let slider = egui::Slider::new(&mut self.stale_window_minutes, 1.0..=15.0);
+                        let slider = if density.compact {
+                            slider.text("Hide").suffix("m")
                         } else {
-                            egui::WindowLevel::Normal
+                            slider.text("Hide (min)")
                         };
-                        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
-                        self.save_settings_now();
-                    }
+                        let slider_response = ui.add_sized(
+                            [density.points(if density.compact { 105.0 } else { 142.0 }), density.points(20.0).max(12.0)],
+                            slider,
+                        ).on_hover_text("Hide attackers after this many minutes");
+                        if slider_response.changed() {
+                            self.mark_settings_dirty();
+                        }
 
-                    if transparency_fits_inline {
+                        let damage_label = if density.compact { "Reset dmg" } else { "Damage reset" };
+                        let damage_slider = egui::Slider::new(
+                            &mut self.damage_reset_seconds,
+                            MIN_DAMAGE_RESET_SECS..=MAX_DAMAGE_RESET_SECS,
+                        ).suffix("s").text(damage_label);
+                        if ui.add_sized(
+                            [density.points(if density.compact { 114.0 } else { 190.0 }), density.points(20.0).max(12.0)],
+                            damage_slider,
+                        ).on_hover_text("Reset all damage percentages after this many seconds without incoming damage (10–300)").changed() {
+                            self.damage_session.expire(utc_now_millis(), self.damage_reset_seconds);
+                            self.mark_settings_dirty();
+                        }
+
+                        let sort_label = if density.compact { "Sort %" } else { "Sort by damage" };
+                        if ui.checkbox(&mut self.sort_by_damage, sort_label)
+                            .on_hover_text("Highest incoming damage share first").changed() {
+                            self.overlay_mode.activity(Instant::now());
+                            self.save_settings_now();
+                        }
+
+                        let top_label = if density.compact { "On top" } else { "Always on top" };
+                        if ui.checkbox(&mut self.always_on_top, top_label)
+                            .on_hover_text("Keep the settings window on top; the overlay is always on top").changed() {
+                            self.overlay_mode.activity(Instant::now());
+                            self.apply_window_level(ctx);
+                            self.save_settings_now();
+                        }
+
+                        if transparency_fits_inline {
+                            self.draw_transparency_controls(ui, ctx, density);
+                        }
+                    });
+                    if !transparency_fits_inline {
                         self.draw_transparency_controls(ui, ctx, density);
                     }
                 });
-                if !transparency_fits_inline {
-                    self.draw_transparency_controls(ui, ctx, density);
-                }
-            });
+        }
 
-        let panel_alpha = self.background_alpha();
+        let panel_alpha = self.panel_alpha();
         egui::CentralPanel::default()
             .frame(egui::Frame::default()
                 .fill(Color32::from_rgba_unmultiplied(3, 3, 5, panel_alpha))
@@ -708,7 +1032,23 @@ impl eframe::App for EveLogApp {
                 }
 
                 if self.tail.is_none() {
-                    let hint = if density.compact { "Open the active Gamelog." } else {
+                    let character_hint;
+                    let hint = if let Some(character) = self.settings_store.character() {
+                        character_hint = if self.log_directory.is_some() {
+                            format!("Waiting for Gamelog: {character}")
+                        } else {
+                            format!("Open a Gamelog to set the folder for {character}")
+                        };
+                        character_hint.as_str()
+                    } else if !self.overlay_mode.is_editing() {
+                        if self.global_shortcut_available() {
+                            "No log selected. Ctrl+Shift+0 to edit."
+                        } else {
+                            "No log selected. Double-click to edit."
+                        }
+                    } else if density.compact {
+                        "Open the active Gamelog."
+                    } else {
                         "Select the active Gamelog to start monitoring new entries."
                     };
                     ui.add(egui::Label::new(
@@ -732,15 +1072,29 @@ impl eframe::App for EveLogApp {
                     return;
                 }
 
+                let damage = &self.damage_session;
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for attacker in attackers {
-                            draw_attacker(ui, attacker, panel_alpha, density);
+                            draw_attacker(ui, attacker, panel_alpha, density, damage, self.damage_reset_seconds);
                             ui.add_space(density.points(3.0));
                         }
                     });
             });
+
+        // Keep the window editable throughout an active pointer interaction,
+        // and evaluate expiry only AFTER processing all settings changes.
+        // Merely receiving combat log lines or hovering never resets the timer.
+        let now = Instant::now();
+        if self.overlay_mode.is_editing() && ctx.input(|input| input.pointer.any_down()) {
+            self.overlay_mode.activity(now);
+        }
+        if self.overlay_mode.expire(now) {
+            self.apply_window_mode(ctx);
+        } else if let Some(seconds) = self.overlay_mode.seconds_left(now) {
+            draw_edit_countdown(ctx, seconds, density);
+        }
 
         ctx.request_repaint_after(Duration::from_millis(150));
     }
@@ -766,6 +1120,19 @@ impl Drop for EveLogApp {
             self.save_settings_now();
         }
     }
+}
+
+/// A foreground paint-only number centered in the application window. It does
+/// not cover controls with an interactive widget or steal mouse/keyboard input.
+fn draw_edit_countdown(ctx: &egui::Context, seconds: u64, density: UiDensity) {
+    let center = ctx.screen_rect().center();
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("edit_countdown")));
+    let font = egui::FontId::proportional(density.points(42.0).max(22.0));
+    let text = seconds.to_string();
+    for (x, y) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {
+        painter.text(center + egui::vec2(x, y), egui::Align2::CENTER_CENTER, &text, font.clone(), Color32::BLACK);
+    }
+    painter.text(center, egui::Align2::CENTER_CENTER, text, font, Color32::WHITE);
 }
 
 fn activity_bucket(age_secs: u64) -> u8 {
@@ -821,6 +1188,8 @@ fn draw_attacker(
     attacker: &AttackerSummary,
     panel_alpha: u8,
     density: UiDensity,
+    damage: &DamageSession,
+    damage_reset_seconds: u64,
 ) {
     let age = attacker.last_seen.elapsed().as_secs();
     // The central panel already paints the selected background alpha. Do not
@@ -843,8 +1212,38 @@ fn draw_attacker(
                 ui.set_min_width(width);
             }
             ui.spacing_mut().item_spacing.y = density.points(2.0);
-            ui.add(egui::Label::new(attacker_header(attacker, age, title_color, density)).wrap())
-                .on_hover_text("Time since the last hostile event from this pilot");
+            let source = DamageSource::new(&attacker.key, attacker.ship.as_deref());
+            let percentage = damage.share_percent(&source);
+            let percent_font = egui::FontId::proportional(density.heading_size());
+            // Anchor the glyphs to the card's available right edge, not to
+            // the variable-width header label or the label's own allocation.
+            let percent_width = ui.painter().layout_no_wrap("100%".to_owned(), percent_font.clone(), title_color).size().x + 2.0;
+            let row_rect = ui.available_rect_before_wrap();
+            let header_width = (row_rect.width() - percent_width - ui.spacing().item_spacing.x).max(1.0);
+            let percentage_text = format!("{percentage:.0}%");
+            let percentage_color = if percentage > 0.0 { title_color } else { Color32::from_gray(150) };
+            let percentage_height = ui.painter().layout_no_wrap(percentage_text.clone(), percent_font.clone(), percentage_color).size().y;
+            ui.allocate_ui_with_layout(
+                egui::vec2(header_width, percentage_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(header_width);
+                    ui.add(egui::Label::new(attacker_header(attacker, age, title_color, density)).wrap())
+                        .on_hover_text("Time since the last hostile event from this pilot");
+                },
+            );
+            let percentage_rect = ui.painter().text(
+                egui::pos2(row_rect.right(), row_rect.top()),
+                egui::Align2::RIGHT_TOP,
+                percentage_text,
+                percent_font,
+                percentage_color,
+            );
+            ui.interact(percentage_rect, ui.id().with(("damage_share", &attacker.key)), egui::Sense::hover())
+                .on_hover_text(format!(
+                    "Current encounter: {:.1} HP / {:.1} HP ({percentage:.2}%). Resets after {damage_reset_seconds}s without incoming damage.",
+                    damage.amount(&source), damage.total(),
+                ));
 
             if attacker.items.is_empty() {
                 ui.add(egui::Label::new(
@@ -857,13 +1256,15 @@ fn draw_attacker(
                     ThreatItemKind::Module => "◈",
                 };
                 let response = ui.add(egui::Label::new(
-                    RichText::new(format!("{icon} {}", item.name))
+                    RichText::new(format!("{icon} {}", item.display_name()))
                         .strong()
                         .color(Color32::from_rgb(236, 236, 236))
                 ).wrap());
                 // The exact item is all that is shown by default. Keep the
                 // broader classification available on demand, without a row.
-                if !item.class_name.is_empty() {
+                if let Some(tracker) = &item.neutralizer {
+                    response.on_hover_text(format!("{}\nEstimated peak number of identical neutralizers in this encounter; {}s observation window. Not an exact fitting or active-module count.", item.class_name, tracker.window_seconds()));
+                } else if !item.class_name.is_empty() {
                     response.on_hover_text(item.class_name.as_str());
                 }
                 // Preserve genuine uncertainty (e.g. ammo alone cannot
@@ -895,7 +1296,7 @@ fn format_age(age_secs: u64) -> String {
     }
 }
 
-fn build_attacker_updates(report: &ParseReport) -> Vec<AttackerSummary> {
+fn build_attacker_updates(report: &ParseReport) -> Vec<AttackerAccumulator> {
     let mut ship_by_pilot: HashMap<String, String> = HashMap::new();
 
     for event in &report.events {
@@ -918,28 +1319,38 @@ fn build_attacker_updates(report: &ParseReport) -> Vec<AttackerSummary> {
         }
     }
 
-    let now = Instant::now();
     let mut grouped: HashMap<String, AttackerAccumulator> = HashMap::new();
 
     for event in &report.events {
         match event {
             ParsedEvent::Damage {
                 direction: Direction::Incoming,
+                timestamp,
                 counterparty,
                 weapon,
+                amount,
                 ..
             } => {
                 let mut identity = parse_actor_identity(counterparty);
                 if identity.ship.is_none() {
-                    identity.ship = ship_by_pilot.get(&identity.key).cloned();
+                    identity.ship = grouped.get(&identity.key).and_then(|entry| entry.ship.clone())
+                        .or_else(|| ship_by_pilot.get(&identity.key).cloned());
                 }
 
                 let entry = grouped
                     .entry(identity.key.clone())
                     .or_insert_with(|| AttackerAccumulator::from_identity(&identity));
 
-                if entry.ship.is_none() {
-                    entry.ship = identity.ship;
+                entry.observe_ship(identity.ship);
+
+                if let Some((timestamp_ms, amount)) = timestamp_millis(timestamp).zip(*amount) {
+                    if amount.is_finite() && amount > 0.0 {
+                        entry.damage_hits.push(DamageHit {
+                            ship: entry.ship.clone(),
+                            timestamp_ms,
+                            amount,
+                        });
+                    }
                 }
 
                 if let Some(weapon_name) = weapon.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
@@ -949,10 +1360,13 @@ fn build_attacker_updates(report: &ParseReport) -> Vec<AttackerSummary> {
                         class_name,
                         note,
                         kind: ThreatItemKind::Weapon,
+                        neutralizer: None,
                     });
                 }
             }
             ParsedEvent::EnergyEffect {
+                timestamp,
+                action,
                 perspective: Perspective::Incoming,
                 counterparty,
                 module,
@@ -960,22 +1374,35 @@ fn build_attacker_updates(report: &ParseReport) -> Vec<AttackerSummary> {
             } => {
                 let mut identity = parse_actor_identity(counterparty);
                 if identity.ship.is_none() {
-                    identity.ship = ship_by_pilot.get(&identity.key).cloned();
+                    identity.ship = grouped.get(&identity.key).and_then(|entry| entry.ship.clone())
+                        .or_else(|| ship_by_pilot.get(&identity.key).cloned());
                 }
 
                 let entry = grouped
                     .entry(identity.key.clone())
                     .or_insert_with(|| AttackerAccumulator::from_identity(&identity));
 
-                if entry.ship.is_none() {
-                    entry.ship = identity.ship;
-                }
+                entry.observe_ship(identity.ship);
 
+                let window = if *action == EnergyAction::EnergyNeutralized {
+                    observation_window_ms(module)
+                } else {
+                    None
+                };
+                if window.is_some() {
+                    if let Some(timestamp_ms) = timestamp_millis(timestamp) {
+                        entry.neut_activations.push(NeutralizerActivation {
+                            module_key: module_key(module),
+                            timestamp_ms,
+                        });
+                    }
+                }
                 entry.add_item(ThreatItem {
                     name: module.clone(),
                     class_name: classify_module(module),
                     note: None,
                     kind: ThreatItemKind::Module,
+                    neutralizer: window.map(NeutralizerCounter::new),
                 });
             }
             ParsedEvent::WarpAttempt { action, source, target, .. } => {
@@ -985,10 +1412,11 @@ fn build_attacker_updates(report: &ParseReport) -> Vec<AttackerSummary> {
                 let mut identity = parse_actor_identity(source);
                 if is_local && !locale::is_self_actor(&identity.pilot)
                     && !report.listener.as_ref().is_some_and(|listener| listener.to_lowercase() == identity.key) {
-                    if identity.ship.is_none() { identity.ship = ship_by_pilot.get(&identity.key).cloned(); }
+                    if identity.ship.is_none() { identity.ship = grouped.get(&identity.key).and_then(|entry| entry.ship.clone())
+                        .or_else(|| ship_by_pilot.get(&identity.key).cloned()); }
                     let entry = grouped.entry(identity.key.clone())
                         .or_insert_with(|| AttackerAccumulator::from_identity(&identity));
-                    if entry.ship.is_none() { entry.ship = identity.ship; }
+                    entry.observe_ship(identity.ship);
                     let class_name = match action {
                         WarpAction::ScrambleAttempt => "Warp scrambler",
                         WarpAction::DisruptionAttempt => "Warp disruptor",
@@ -998,6 +1426,7 @@ fn build_attacker_updates(report: &ParseReport) -> Vec<AttackerSummary> {
                         class_name: class_name.into(),
                         note: Some("Exact module model is not logged.".into()),
                         kind: ThreatItemKind::Module,
+                        neutralizer: None,
                     });
                 }
             }
@@ -1005,10 +1434,7 @@ fn build_attacker_updates(report: &ParseReport) -> Vec<AttackerSummary> {
         }
     }
 
-    grouped
-        .into_values()
-        .map(|accumulator| accumulator.into_summary(now))
-        .collect()
+    grouped.into_values().collect()
 }
 
 fn add_ship_observation(map: &mut HashMap<String, String>, actor: &str) {
@@ -1244,6 +1670,342 @@ fn contains_any(value: &str, needles: &[&str]) -> bool {
 mod tests {
     use super::*;
 
+    fn neut_line(timestamp: &str, ship: &str, pilot: &str, module: &str, color: &str) -> String {
+        format!("[ {timestamp} ] (combat) <color={color}><b>419 GJ</b> energy neutralized {ship} / {pilot} TSTA / - {module}\n")
+    }
+
+    fn observed_neut_count(app: &EveLogApp, pilot: &str, module: &str) -> Option<usize> {
+        app.attackers.iter().find(|attacker| attacker.pilot == pilot)?
+            .items.iter().find(|item| item.name == module)?.neutralizer.as_ref()?.estimated_count()
+    }
+
+    #[test]
+    fn counts_neutralizers_across_batches_using_log_time() {
+        let mut app = EveLogApp::new(AppSettings::default());
+        let module = "Heavy Abyssal Energy Neutralizer";
+        for (timestamp, expected) in [("2026.12.16 23:59:55", 1), ("2026.12.17 00:00:15", 2),
+            ("2026.12.17 00:00:19", 2), ("2026.12.17 00:00:39", 2)] {
+            let line = neut_line(timestamp, "Nightmare", "Alpha", module, "0xffe57f7f");
+            let report = eve_log_parser::parse_text(&line, None);
+            app.apply_new_events(&report);
+            assert_eq!(observed_neut_count(&app, "Alpha", module), Some(expected));
+        }
+        assert_eq!(app.attackers[0].items[0].display_name(), "≈2× Heavy Abyssal Energy Neutralizer");
+    }
+
+    #[test]
+    fn neutralizer_counts_are_separate_for_pilot_and_exact_model() {
+        let mut app = EveLogApp::new(AppSettings::default());
+        let t = "2026.12.17 00:01:00";
+        let heavy = "Heavy Abyssal Energy Neutralizer";
+        let medium = "Medium Energy Neutralizer II";
+        let line = neut_line(t, "Nightmare", "Alpha", heavy, "0xffe57f7f");
+        let log = format!("{line}{line}{}{}{}", neut_line(t, "Nightmare", "Beta", heavy, "0xffe57f7f"),
+            neut_line(t, "Nightmare", "Alpha", medium, "0xffe57f7f"),
+            neut_line(t, "Nightmare", "Alpha", heavy, "0xff7fffff"));
+        app.apply_new_events(&eve_log_parser::parse_text(&log, None));
+        assert_eq!(observed_neut_count(&app, "Alpha", heavy), Some(2));
+        assert_eq!(observed_neut_count(&app, "Alpha", medium), Some(1));
+        assert_eq!(observed_neut_count(&app, "Beta", heavy), Some(1));
+    }
+
+    #[test]
+    fn new_ship_and_expired_contact_reset_the_neutralizer_estimate() {
+        let mut app = EveLogApp::new(AppSettings::default());
+        let module = "Heavy Abyssal Energy Neutralizer";
+        let line = neut_line("2026.12.17 00:01:00", "Nightmare", "Alpha", module, "0xffe57f7f");
+        app.apply_new_events(&eve_log_parser::parse_text(&format!("{line}{line}"), None));
+        assert_eq!(observed_neut_count(&app, "Alpha", module), Some(2));
+        // Both hulls appear in the same polling batch. Keep only the current hull.
+        let switched = format!("{}{}", neut_line("2026.12.17 00:01:05", "Nightmare", "Alpha", module, "0xffe57f7f"),
+            neut_line("2026.12.17 00:01:06", "Vargur", "Alpha", module, "0xffe57f7f"));
+        app.apply_new_events(&eve_log_parser::parse_text(&switched, None));
+        assert_eq!(app.attackers[0].ship.as_deref(), Some("Vargur"));
+        assert_eq!(observed_neut_count(&app, "Alpha", module), Some(1));
+        app.attackers[0].last_seen = Instant::now() - Duration::from_secs(301);
+        let new_contact = neut_line("2026.12.17 00:07:00", "Vargur", "Alpha", module, "0xffe57f7f");
+        app.apply_new_events(&eve_log_parser::parse_text(&new_contact, None));
+        assert_eq!(observed_neut_count(&app, "Alpha", module), Some(1));
+    }
+
+    #[test]
+    fn damage_share_uses_incoming_hp_from_localized_and_plain_log_lines() {
+        let mut app = EveLogApp::new(AppSettings::default());
+        let now = timestamp_millis("2026.12.17 00:01:00").unwrap();
+        let log = concat!(
+            "[2026.12.17 00:00:20] (combat) 200 from Alpha[TSTA](Nightmare) - Mega Pulse Laser II - Hits\n",
+            "[2026.12.17 00:00:55] (бой) 100 от Alpha[TSTA](Nightmare) - Mega Pulse Laser II - Попадание\n",
+            "[2026.12.17 00:00:56] (combat) <color=0xffcc0000><b>700</b> <font>from</font> <b>Beta[TSTB](Vargur)</b> - 800mm Repeating Cannon II - Hits\n",
+            "[2026.12.17 00:00:57] (combat) 900 to Alpha[TSTA](Nightmare) - Mega Pulse Laser II - Hits\n",
+            "[2026.12.17 00:00:58] (combat) Alpha misses you completely - Mega Pulse Laser II\n",
+            "[2026.12.17 00:00:59] (combat) Gamma - Mega Pulse Laser II - Hits\n",
+            "[2026.12.17 00:01:00] (combat) <color=0xffe57f7f><b>419 GJ</b> energy neutralized Nightmare / Delta TSTA / - Heavy Abyssal Energy Neutralizer\n",
+        );
+        let report = eve_log_parser::parse_text(log, None);
+        app.apply_new_events_at(&report, now);
+        let a = DamageSource::new("Alpha", Some("Nightmare"));
+        let b = DamageSource::new("Beta", Some("Vargur"));
+        let totals = &app.damage_session;
+        assert_eq!(totals.total(), 1000.0);
+        assert_eq!(totals.share_percent(&a), 30.0);
+        assert_eq!(totals.share_percent(&b), 70.0);
+        assert_eq!(totals.share_percent(&DamageSource::new("Delta", Some("Nightmare"))), 0.0);
+        // A shorter hide timer has no effect on the damage denominator.
+        app.stale_window_minutes = 1.0;
+        app.attackers.iter_mut().find(|actor| actor.pilot == "Beta").unwrap().last_seen =
+            Instant::now() - Duration::from_secs(61);
+        app.expire_old_attackers();
+        assert!(!app.attackers.iter().any(|actor| actor.pilot == "Beta"));
+        app.damage_session.expire(now + 55_999, app.damage_reset_seconds);
+        assert_eq!(app.damage_session.share_percent(&a), 30.0);
+        assert_eq!(app.damage_session.share_percent(&b), 70.0);
+        app.damage_session.expire(now + 56_000, app.damage_reset_seconds);
+        assert_eq!(app.damage_session.total(), 0.0);
+    }
+
+    #[test]
+    fn damage_reset_is_global_and_batch_processing_is_chronological() {
+        let mut app = EveLogApp::new(AppSettings {
+            damage_reset_seconds: 10,
+            ..AppSettings::default()
+        });
+        let start = timestamp_millis("2026.12.17 00:00:00").unwrap();
+        let log = concat!(
+            "[2026.12.17 00:00:00] (combat) 900 from Beta[TST](Vargur) - 800mm Repeating Cannon II - Hits\n",
+            "[2026.12.17 00:00:15] (combat) 100 from Alpha[TST](Nightmare) - Mega Pulse Laser II - Hits\n",
+            "[2026.12.17 00:00:20] (combat) 300 from Beta[TST](Vargur) - 800mm Repeating Cannon II - Hits\n",
+        );
+        let a = DamageSource::new("Alpha", Some("Nightmare"));
+        let b = DamageSource::new("Beta", Some("Vargur"));
+        app.apply_new_events_at(&eve_log_parser::parse_text(log, None), start + 20_000);
+        assert_eq!(app.damage_session.total(), 400.0);
+        assert_eq!(app.damage_session.share_percent(&a), 25.0);
+        assert_eq!(app.damage_session.share_percent(&b), 75.0);
+        // Old hits remain in the totals until all attackers stop dealing
+        // damage. Other combat activity must not extend the damage deadline.
+        let noise = concat!(
+            "[2026.12.17 00:00:28] (combat) 900 to Alpha[TST](Nightmare) - Mega Pulse Laser II - Hits\n",
+            "[2026.12.17 00:00:29] (combat) Beta misses you completely - 800mm Repeating Cannon II\n",
+            "[2026.12.17 00:00:29] (combat) <color=0xffe57f7f><b>419 GJ</b> energy neutralized Nightmare / Alpha TST / - Heavy Abyssal Energy Neutralizer\n",
+        );
+        app.apply_new_events_at(&eve_log_parser::parse_text(noise, None), start + 29_999);
+        assert_eq!(app.damage_session.share_percent(&a), 25.0);
+        assert_eq!(app.damage_session.share_percent(&b), 75.0);
+        app.damage_session.expire(start + 30_000, app.damage_reset_seconds);
+        assert_eq!(app.damage_session.share_percent(&a), 0.0);
+        assert_eq!(app.damage_session.share_percent(&b), 0.0);
+        assert_eq!(app.attackers.len(), 2);
+
+        let next = "[2026.12.17 00:00:31] (combat) 20 from Alpha[TST](Nightmare) - Hits";
+        app.apply_new_events_at(&eve_log_parser::parse_text(next, None), start + 31_000);
+        assert_eq!(app.damage_session.total(), 20.0);
+        assert_eq!(app.damage_session.share_percent(&a), 100.0);
+        assert_eq!(app.damage_session.share_percent(&b), 0.0);
+    }
+
+    #[test]
+    fn damage_share_separates_hulls_even_within_one_polling_batch() {
+        let mut app = EveLogApp::new(AppSettings::default());
+        let now = timestamp_millis("2026.12.17 00:01:00").unwrap();
+        let log = concat!(
+            "[2026.12.17 00:00:50] (combat) 600 from Alpha[TST](Nightmare) - Mega Pulse Laser II - Hits\n",
+            "[2026.12.17 00:00:55] (combat) 400 from Alpha[TST](Vargur) - 800mm Repeating Cannon II - Hits\n",
+        );
+        app.apply_new_events_at(&eve_log_parser::parse_text(log, None), now);
+        assert_eq!(app.attackers.len(), 1);
+        assert_eq!(app.attackers[0].ship.as_deref(), Some("Vargur"));
+        let totals = &app.damage_session;
+        let source = DamageSource::new(&app.attackers[0].key, app.attackers[0].ship.as_deref());
+        assert_eq!(totals.total(), 1000.0);
+        assert_eq!(totals.share_percent(&source), 40.0);
+    }
+
+    #[test]
+    fn damage_share_resolves_pilot_only_hits_and_resets_on_new_log() {
+        let mut app = EveLogApp::new(AppSettings::default());
+        let now = timestamp_millis("2026.12.17 00:01:00").unwrap();
+        for line in [
+            "[2026.12.17 00:00:50] (combat) 100 from Alpha - Hits",
+            "[2026.12.17 00:00:55] (combat) 300 from Alpha[TST](Nightmare) - Hits",
+            "[2026.12.17 00:01:00] (combat) 100 from Alpha - Hits",
+        ] {
+            app.apply_new_events_at(&eve_log_parser::parse_text(line, None), now);
+        }
+        let source = DamageSource::new("Alpha", Some("Nightmare"));
+        let totals = &app.damage_session;
+        assert_eq!(totals.amount(&source), 500.0);
+        assert_eq!(totals.share_percent(&source), 100.0);
+
+        let path = std::env::temp_dir().join(format!("eve-damage-reset-{}.log", std::process::id()));
+        std::fs::write(&path, "[2026.12.17 00:00:59] (combat) 999 from Alpha - Hits\n").unwrap();
+        app.start_monitoring(path.clone());
+        assert_eq!(app.damage_session.total(), 0.0);
+        assert!(app.attackers.is_empty());
+        assert!(app.tail.as_mut().unwrap().read_new_complete_lines().unwrap().is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn damage_reset_settings_default_clamp_migrate_and_round_trip() {
+        let old: AppSettings = serde_json::from_str(r#"{"semi_transparent":true}"#).unwrap();
+        assert_eq!(EveLogApp::new(old).damage_reset_seconds, 60);
+        let legacy: AppSettings = serde_json::from_str(r#"{"damage_window_seconds":45}"#).unwrap();
+        assert_eq!(EveLogApp::new(legacy).damage_reset_seconds, 45);
+        for (requested, expected) in [(0, 10), (10, 10), (90, 90), (300, 300), (600, 300)] {
+            let app = EveLogApp::new(AppSettings {
+                damage_reset_seconds: requested,
+                ..AppSettings::default()
+            });
+            assert_eq!(app.damage_reset_seconds, expected);
+            let restored: AppSettings = serde_json::from_str(
+                &serde_json::to_string(&app.current_settings()).unwrap()
+            ).unwrap();
+            assert_eq!(restored.damage_reset_seconds, expected);
+        }
+    }
+
+    #[test]
+    fn damage_sort_orders_highest_first_and_preserves_activity_order_on_ties() {
+        let mut app = EveLogApp::new(AppSettings::default());
+        let now = timestamp_millis("2026.12.17 00:01:00").unwrap();
+        let log = concat!(
+            "[2026.12.17 00:01:00] (combat) 800 from Alpha[TST](Nightmare) - Mega Pulse Laser II - Hits\n",
+            "[2026.12.17 00:01:00] (combat) 100 from Beta[TST](Vargur) - 800mm Repeating Cannon II - Hits\n",
+            "[2026.12.17 00:01:00] (combat) 100 from Gamma[TST](Golem) - Cruise Missile Launcher II - Hits\n",
+        );
+        app.apply_new_events_at(&eve_log_parser::parse_text(log, None), now);
+        let names = |app: &EveLogApp| app.visible_attackers().into_iter()
+            .map(|attacker| attacker.pilot.clone()).collect::<Vec<_>>();
+        let original = names(&app);
+        assert_eq!(original, vec!["Gamma", "Beta", "Alpha"]);
+        app.sort_by_damage = true;
+        assert_eq!(names(&app), vec!["Alpha", "Gamma", "Beta"]);
+        let restored: AppSettings = serde_json::from_str(&serde_json::to_string(&app.current_settings()).unwrap()).unwrap();
+        assert!(restored.sort_by_damage);
+        app.sort_by_damage = false;
+        assert_eq!(names(&app), original);
+        app.sort_by_damage = true;
+        app.damage_session.expire(now + 60_000, app.damage_reset_seconds);
+        assert_eq!(names(&app), original);
+    }
+
+    #[test]
+    fn named_profiles_find_and_switch_logs_without_replaying_old_sessions() {
+        use std::fs::FileTimes;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let root = std::env::temp_dir().join(format!(
+            "eve-app-profiles-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let directory = root.join("Gamelogs");
+        std::fs::create_dir_all(&directory).unwrap();
+        let log = |filename: &str, character: &str, timestamp: &str, modified: u64| {
+            let path = directory.join(filename);
+            std::fs::write(&path, format!(
+                "Gamelog\nListener: {character}\nSession Started: {timestamp}\n[{timestamp}] (combat) 100 from Enemy - Hits\n"
+            )).unwrap();
+            File::options().write(true).open(&path).unwrap().set_times(
+                FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(modified))
+            ).unwrap();
+            path
+        };
+        let old = log("20261216_230000_123.txt", "Alpha Pilot", "2026.12.16 23:00:00", 100);
+        let other = log("20261217_000000_456.txt", "Beta Pilot", "2026.12.17 00:00:00", 200);
+        let default_store = SettingsStore::for_test(root.clone(), None);
+        let mut default_app = EveLogApp::new_with_store(default_store.load(), default_store.clone(), 0);
+        // The default profile stores the selected file's directory.
+        default_app.select_log_file(other.clone());
+        assert_eq!(default_store.load().log_directory.as_deref(), Some(directory.as_path()));
+
+        let store = SettingsStore::for_test(root.clone(), Some("Alpha Pilot"));
+        let launch = timestamp_millis("2026.12.17 00:01:00").unwrap();
+        let settings = store.load();
+        assert_eq!(settings.log_directory.as_deref(), Some(directory.as_path()));
+        let mut app = EveLogApp::new_with_store(settings, store, launch);
+        let wait_for = |app: &mut EveLogApp, path: &std::path::Path| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                app.poll_discovery();
+                if app.tail.as_ref().is_some_and(|tail| tail.path.as_path() == path) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("Character log was not selected: {}", path.display());
+        };
+        wait_for(&mut app, &old);
+        assert!(app.tail.as_mut().unwrap().read_new_complete_lines().unwrap().is_none());
+        assert!(LogTail::open(other, Some("Alpha Pilot"), Some(launch)).is_err());
+
+        // Combat from this new session is later than launch. Preserve the
+        // initial hit even though discovery runs only every 15 seconds.
+        let new = log("20261217_000120_123.txt", "Alpha Pilot", "2026.12.17 00:01:20", 300);
+        app.discovery.reset(); // Skip the wall-clock wait in this test only.
+        wait_for(&mut app, &new);
+        let tail = app.tail.as_mut().unwrap();
+        let text = tail.read_new_complete_lines().unwrap().unwrap();
+        let report = eve_log_parser::parse_text(&text, None);
+        assert_eq!(report.stats.incoming_damage_hp, 100.0);
+        assert!(tail.read_new_complete_lines().unwrap().is_none());
+        assert!(LogTail::open(new, Some("Alpha Pilot"), None).unwrap().read_new_complete_lines().unwrap().is_none());
+        drop(app);
+        drop(default_app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn settings_change_restarts_edit_timeout() {
+        let mut app = EveLogApp::new(AppSettings::default());
+        let start = Instant::now() - Duration::from_secs(6);
+        app.overlay_mode = OverlayMode::editing(start);
+        assert_eq!(app.overlay_mode.seconds_left(Instant::now()), Some(1));
+        app.mark_settings_dirty();
+        assert_eq!(app.overlay_mode.seconds_left(Instant::now()), Some(7));
+        assert!(app.settings_dirty_since.is_some());
+        app.settings_dirty_since = None;
+    }
+
+    #[test]
+    fn movement_and_resize_restart_edit_timeout_but_unchanged_geometry_does_not() {
+        let start = Instant::now();
+        let mut app = EveLogApp::new(AppSettings::default());
+        app.overlay_mode = OverlayMode::editing(start);
+        let initial = WindowGeometry { position: Some([10.0, 20.0]), size: [220.0, 160.0] };
+        app.observe_window_geometry(initial, start);
+        app.observe_window_geometry(initial, start + Duration::from_secs(3));
+        assert_eq!(app.overlay_mode.seconds_left(start + Duration::from_secs(3)), Some(4));
+        let moved_at = start + Duration::from_secs(6);
+        let moved = WindowGeometry { position: Some([30.0, 20.0]), ..initial };
+        app.observe_window_geometry(moved, moved_at);
+        assert_eq!(app.overlay_mode.seconds_left(moved_at), Some(7));
+        let resized_at = moved_at + Duration::from_secs(6);
+        let resized = WindowGeometry { size: [180.0, 140.0], ..moved };
+        app.observe_window_geometry(resized, resized_at);
+        assert_eq!(app.overlay_mode.seconds_left(resized_at), Some(7));
+        assert!(!app.overlay_mode.expire(resized_at + Duration::from_secs(6)));
+        assert!(app.overlay_mode.expire(resized_at + Duration::from_secs(7)));
+        // Tests must not write to the real user preferences directory.
+        app.pending_geometry = None;
+        app.geometry_dirty_since = None;
+    }
+
+    #[test]
+    fn position_reported_late_is_used_for_future_move_detection() {
+        let start = Instant::now();
+        let mut app = EveLogApp::new(AppSettings::default());
+        app.overlay_mode = OverlayMode::editing(start);
+        let initial = WindowGeometry { position: None, size: [220.0, 160.0] };
+        app.observe_window_geometry(initial, start);
+        let with_position = WindowGeometry { position: Some([10.0, 20.0]), ..initial };
+        app.observe_window_geometry(with_position, start + Duration::from_secs(1));
+        assert!(app.pending_geometry.is_none());
+        let moved_at = start + Duration::from_secs(5);
+        app.observe_window_geometry(WindowGeometry { position: Some([15.0, 25.0]), ..initial }, moved_at);
+        assert_eq!(app.overlay_mode.seconds_left(moved_at), Some(7));
+        app.pending_geometry = None;
+        app.geometry_dirty_since = None;
+    }
+
     #[test]
     fn legacy_settings_keep_the_previous_transparency_level() {
         let old_json = r#"{"semi_transparent":true,"always_on_top":true,"window_size":[190.0,150.0]}"#;
@@ -1284,16 +2046,36 @@ mod tests {
         assert_eq!(background_alpha(true, 0), 255);
         assert_eq!(background_alpha(true, 90), 26);
         assert_eq!(background_alpha(false, 90), 255);
+        assert_eq!(background_alpha(true, 100), 0);
+        assert_eq!(background_alpha(false, 100), 255);
         let app = EveLogApp::new(AppSettings {
             semi_transparent: true,
             transparency_percent: 255,
             ..AppSettings::default()
         });
         assert_eq!(app.transparency_percent, MAX_TRANSPARENCY_PERCENT);
-        assert_eq!(app.background_alpha(), 26);
+        assert_eq!(app.background_alpha(), 0);
         for percent in 1..=MAX_TRANSPARENCY_PERCENT {
             assert!(background_alpha(true, percent) <= background_alpha(true, percent - 1));
         }
+    }
+
+    #[test]
+    fn fully_transparent_value_is_persisted_and_restored() {
+        let mut app = EveLogApp::new(AppSettings {
+            semi_transparent: true,
+            transparency_percent: 100,
+            ..AppSettings::default()
+        });
+        assert_eq!(app.background_alpha(), 0);
+        app.semi_transparent = false;
+        let saved = serde_json::to_string(&app.current_settings()).unwrap();
+        let mut restored = EveLogApp::new(serde_json::from_str(&saved).unwrap());
+        assert_eq!(restored.transparency_percent, 100);
+        assert_eq!(restored.background_alpha(), 255);
+        restored.semi_transparent = true;
+        assert_eq!(restored.background_alpha(), 0);
+        assert_eq!(restored.panel_alpha(), if cfg!(target_os = "windows") { 1 } else { 0 });
     }
 
     #[test]

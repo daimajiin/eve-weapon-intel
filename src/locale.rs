@@ -55,6 +55,11 @@ pub fn listener_header(line: &str) -> Option<&str> {
     if listener { Some(value) } else { None }
 }
 
+pub fn session_started_header(line: &str) -> Option<&str> {
+    let (listener, value) = header(line)?;
+    if listener { None } else { Some(value) }
+}
+
 pub(crate) fn hit_quality(value: &str) -> bool {
     matches!(value.trim().trim_end_matches(&['.', '!', '。'][..]).to_lowercase().as_str(),
         "hits" | "smashes" | "penetrates" | "grazes" | "glances off" |
