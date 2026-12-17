@@ -8,11 +8,25 @@ pub const EDIT_IDLE_TIMEOUT: Duration = Duration::from_secs(7);
 pub struct OverlayMode {
     // None means the borderless overlay is active.
     last_edit_activity: Option<Instant>,
+    auto_overlay: bool,
 }
 
 impl OverlayMode {
     pub fn editing(now: Instant) -> Self {
-        Self { last_edit_activity: Some(now) }
+        Self { last_edit_activity: Some(now), auto_overlay: true }
+    }
+
+    pub fn auto_overlay(&self) -> bool {
+        self.auto_overlay
+    }
+
+    /// Enabling starts a fresh seven-second interval. Disabling removes
+    /// the countdown without changing the decorated settings window.
+    pub fn set_auto_overlay(&mut self, enabled: bool, now: Instant) {
+        if self.auto_overlay != enabled {
+            self.auto_overlay = enabled;
+            self.activity(now);
+        }
     }
 
     pub fn is_editing(&self) -> bool {
@@ -40,6 +54,7 @@ impl OverlayMode {
 
     /// Round up so the counter begins at 7, then reads 6, 5, ..., 1.
     pub fn seconds_left(&self, now: Instant) -> Option<u64> {
+        if !self.auto_overlay { return None; }
         self.last_edit_activity.map(|last| {
             let remaining = EDIT_IDLE_TIMEOUT.saturating_sub(now.saturating_duration_since(last));
             remaining.as_secs() + if remaining.subsec_nanos() != 0 { 1 } else { 0 }
@@ -74,6 +89,24 @@ mod tests {
         assert!(mode.open_settings(start + Duration::from_secs(8)));
         assert!(!mode.mouse_passthrough(true));
         assert!(!mode.mouse_passthrough(false));
+    }
+
+    #[test]
+    fn disabled_auto_overlay_keeps_edit_mode_until_reenabled() {
+        let start = Instant::now();
+        let mut mode = OverlayMode::editing(start);
+        mode.set_auto_overlay(false, start + Duration::from_secs(6));
+        let later = start + Duration::from_secs(60);
+        assert!(mode.is_editing());
+        assert_eq!(mode.seconds_left(later), None);
+        assert!(!mode.expire(later));
+        assert!(!mode.mouse_passthrough(true));
+        mode.open_settings(later);
+        assert_eq!(mode.seconds_left(later), None);
+        mode.set_auto_overlay(true, later);
+        assert_eq!(mode.seconds_left(later), Some(7));
+        assert!(!mode.expire(later + Duration::from_secs(6)));
+        assert!(mode.expire(later + Duration::from_secs(7)));
     }
 
     #[test]

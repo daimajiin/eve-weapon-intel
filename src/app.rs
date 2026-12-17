@@ -1,6 +1,8 @@
 use eframe::egui::{self, Color32, RichText};
-use crate::ui_layout::{normalize_window_size, scaled_style, UiDensity, DEFAULT_WINDOW_SIZE};
-use crate::hotkey::{local_shortcut_pressed, SharedShortcut};
+use crate::ui_layout::{normalize_window_size, scaled_style, UiDensity, SettingsHeight, DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE};
+use crate::hotkey::{self, local_shortcut_pressed, HotkeyConfig, SharedShortcut};
+use crate::focus::{self, FocusStatus, FocusTracker};
+use crate::native_visibility::NativeVisibility;
 use crate::overlay::OverlayMode;
 use crate::profiles::{same_character, SettingsStore};
 use crate::log_discovery::{is_newer_than, read_header, LogDiscovery};
@@ -35,6 +37,9 @@ fn background_alpha(enabled: bool, transparency_percent: u8) -> u8 {
 #[serde(default)]
 pub struct AppSettings {
     pub sort_by_damage: bool,
+    pub hotkey: HotkeyConfig,
+    pub focus_only: bool,
+    pub auto_overlay: bool,
     pub log_directory: Option<PathBuf>,
     pub always_on_top: bool,
     pub semi_transparent: bool,
@@ -50,6 +55,9 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             sort_by_damage: false,
+            hotkey: HotkeyConfig::default(),
+            focus_only: false,
+            auto_overlay: true,
             log_directory: None,
             always_on_top: false,
             semi_transparent: false,
@@ -72,6 +80,9 @@ impl AppSettings {
         self.transparency_percent = self.transparency_percent.min(MAX_TRANSPARENCY_PERCENT);
 
         self.window_size = normalize_window_size(self.window_size);
+        if !self.hotkey.valid() {
+            self.hotkey = HotkeyConfig::default();
+        }
 
         if let Some(position) = self.window_position {
             if !position[0].is_finite() || !position[1].is_finite() {
@@ -346,10 +357,26 @@ impl LogTail {
     }
 }
 
+const HOTKEY_CONFIRM_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct PendingHotkey {
+    candidate: HotkeyConfig,
+    previous_available: bool,
+    started: Instant,
+}
+
 pub struct EveLogApp {
     settings_store: SettingsStore,
     log_directory: Option<PathBuf>,
     sort_by_damage: bool,
+    hotkey: HotkeyConfig,
+    hotkey_editor: Option<String>,
+    recording_hotkey: bool,
+    pending_hotkey: Option<PendingHotkey>,
+    hotkey_notice: Option<String>,
+    focus_only: bool,
+    focus_tracker: FocusTracker,
+    native_visibility: NativeVisibility,
     discovery: LogDiscovery,
     monitored_paths: HashSet<PathBuf>,
     launch_ms: i64,
@@ -368,6 +395,7 @@ pub struct EveLogApp {
     unrecognized_recent: bool,
     apply_startup_window_settings: bool,
     overlay_mode: OverlayMode,
+    settings_height: SettingsHeight,
     global_shortcut: Option<SharedShortcut>,
     geometry_settle_until: Option<Instant>,
     window_position: Option<[f32; 2]>,
@@ -393,10 +421,21 @@ impl EveLogApp {
 
     pub fn new_with_store(settings: AppSettings, settings_store: SettingsStore, launch_ms: i64) -> Self {
         let settings = settings.normalized();
+        let now = Instant::now();
+        let mut overlay_mode = OverlayMode::editing(now);
+        overlay_mode.set_auto_overlay(settings.auto_overlay, now);
         Self {
             settings_store,
             log_directory: settings.log_directory,
             sort_by_damage: settings.sort_by_damage,
+            hotkey: settings.hotkey,
+            hotkey_editor: None,
+            recording_hotkey: false,
+            pending_hotkey: None,
+            hotkey_notice: None,
+            focus_only: settings.focus_only,
+            focus_tracker: FocusTracker::default(),
+            native_visibility: NativeVisibility::default(),
             discovery: LogDiscovery::default(),
             monitored_paths: HashSet::new(),
             launch_ms,
@@ -414,7 +453,8 @@ impl EveLogApp {
             waiting_for_new_lines: false,
             unrecognized_recent: false,
             apply_startup_window_settings: true,
-            overlay_mode: OverlayMode::editing(Instant::now()),
+            overlay_mode,
+            settings_height: SettingsHeight::default(),
             global_shortcut: None,
             geometry_settle_until: None,
             window_position: settings.window_position,
@@ -430,7 +470,7 @@ impl EveLogApp {
 
     /// Called only by the native app creator, on the window event-loop thread.
     pub fn enable_global_shortcut(&mut self) {
-        self.global_shortcut = Some(SharedShortcut::new());
+        self.global_shortcut = Some(SharedShortcut::new(self.hotkey));
     }
 
     fn global_shortcut_available(&self) -> bool {
@@ -462,6 +502,12 @@ impl EveLogApp {
         // size and outer position rather than allowing repeated switches to
         // progressively resize or move the window. Wayland may ignore position.
         ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
+        if !editing {
+            self.settings_height.reset();
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+                egui::vec2(MIN_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1])
+            ));
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(editing));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(geometry.size[0], geometry.size[1])));
         if let Some([x, y]) = geometry.position {
@@ -485,9 +531,75 @@ impl EveLogApp {
         ctx.request_repaint();
     }
 
+    fn begin_hotkey_change(&mut self, candidate: HotkeyConfig, now: Instant) {
+        self.recording_hotkey = false;
+        self.hotkey_editor = None;
+        self.hotkey_notice = None;
+        self.overlay_mode.activity(now);
+        if candidate == self.hotkey { return; }
+        let previous_available = self.global_shortcut_available();
+        // Release this instance's old registration before installing a new
+        // one. Other instances in that group can take over independently.
+        drop(self.global_shortcut.take());
+        self.global_shortcut = Some(SharedShortcut::new(candidate));
+        if self.global_shortcut_available() || !hotkey::native_supported() {
+            self.hotkey = candidate;
+            self.save_settings_now();
+        } else {
+            // A relay owner may need a heartbeat to confirm the new combo.
+            // Keep the old persisted setting until this transaction finishes.
+            self.pending_hotkey = Some(PendingHotkey { candidate, previous_available, started: now });
+        }
+    }
+
+    fn finish_pending_hotkey(&mut self, now: Instant) {
+        let Some(pending) = self.pending_hotkey.as_ref() else { return; };
+        let available = self.global_shortcut_available();
+        if !available && now.saturating_duration_since(pending.started) < HOTKEY_CONFIRM_TIMEOUT {
+            self.overlay_mode.activity(now);
+            return;
+        }
+        let pending = self.pending_hotkey.take().expect("pending shortcut");
+        if available || !pending.previous_available {
+            self.hotkey = pending.candidate;
+            self.save_settings_now();
+            if !available {
+                self.hotkey_notice = Some("Global shortcut unavailable; double-click to reopen settings.".into());
+            }
+        } else {
+            drop(self.global_shortcut.take());
+            self.global_shortcut = Some(SharedShortcut::new(self.hotkey));
+            self.hotkey_notice = Some(format!("{} unavailable; kept {}.", pending.candidate.label(), self.hotkey.label()));
+        }
+        self.overlay_mode.activity(now);
+    }
+
     fn handle_edit_shortcut(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
         let was_available = self.global_shortcut_available();
-        let global_pressed = self.global_shortcut.as_mut().is_some_and(|shortcut| shortcut.poll(Instant::now()));
+        let global_pressed = self.global_shortcut.as_mut().is_some_and(|shortcut| shortcut.poll(now));
+        if self.pending_hotkey.is_some() {
+            self.finish_pending_hotkey(now);
+            return;
+        }
+        if self.recording_hotkey {
+            let event = ctx.input(|input| input.events.iter().find(|event|
+                matches!(event, egui::Event::Key { pressed: true, repeat: false, .. })).cloned());
+            if let Some(event) = event {
+                self.overlay_mode.activity(now);
+                if matches!(&event, egui::Event::Key { key: egui::Key::Escape, .. }) {
+                    self.recording_hotkey = false;
+                    self.hotkey_notice = None;
+                } else if let Some(config) = HotkeyConfig::from_event(&event) {
+                    self.hotkey_editor = Some(config.label());
+                    self.recording_hotkey = false;
+                    self.hotkey_notice = None;
+                } else {
+                    self.hotkey_notice = Some("Press a modifier + key, or F1–F12. Esc cancels.".into());
+                }
+            }
+            return;
+        }
         let available = self.global_shortcut_available();
         if was_available != available && !self.overlay_mode.is_editing() {
             // Recover mouse input if the shortcut owner disappears; enable
@@ -497,7 +609,8 @@ impl EveLogApp {
             ));
             ctx.request_repaint();
         }
-        let local_pressed = ctx.input(|input| input.events.iter().any(local_shortcut_pressed));
+        let local_pressed = self.hotkey_editor.is_none() && ctx.input(|input|
+            input.events.iter().any(|event| local_shortcut_pressed(event, self.hotkey)));
         // Double-click remains a fallback when registration failed or the
         // platform does not honor mouse passthrough. If native passthrough is
         // active, this overlay receives no click and the global shortcut opens it.
@@ -519,6 +632,9 @@ impl EveLogApp {
     fn current_settings(&self) -> AppSettings {
         AppSettings {
             sort_by_damage: self.sort_by_damage,
+            hotkey: self.hotkey,
+            focus_only: self.focus_only,
+            auto_overlay: self.overlay_mode.auto_overlay(),
             log_directory: self.log_directory.clone(),
             always_on_top: self.always_on_top,
             semi_transparent: self.semi_transparent,
@@ -555,13 +671,131 @@ impl EveLogApp {
         }
     }
 
+    /// Focus-only hiding temporarily overrides the effective background
+    /// alpha, even if the user's transparency checkbox is disabled.
+    fn effective_panel_alpha(&self, hidden: bool) -> u8 {
+        if hidden {
+            background_alpha(true, MAX_TRANSPARENCY_PERCENT)
+        } else {
+            self.panel_alpha()
+        }
+    }
+
+    fn focus_character(&self) -> Option<&str> {
+        self.settings_store.character().or_else(||
+            self.tail.as_ref().and_then(|tail| tail.listener.as_deref()))
+    }
+
+    fn poll_focus(&mut self) {
+        let character = self.focus_character().map(str::to_owned);
+        self.focus_tracker.update(Instant::now(), self.focus_only, character.as_deref());
+    }
+
+    fn draw_focus_and_hotkey_controls(&mut self, ui: &mut egui::Ui, density: UiDensity) {
+        ui.horizontal_wrapped(|ui| {
+            let mut auto_overlay = self.overlay_mode.auto_overlay();
+            if ui.checkbox(&mut auto_overlay, "Auto overlay")
+                .on_hover_text("Enter the borderless overlay after 7 seconds of inactivity").changed() {
+                self.overlay_mode.set_auto_overlay(auto_overlay, Instant::now());
+                self.save_settings_now();
+            }
+            let label = if density.compact { "Focus only" } else { "Only active EVE" };
+            if ui.checkbox(&mut self.focus_only, label)
+                .on_hover_text("Show the overlay only when the game window of this character has focus").changed() {
+                self.focus_tracker.invalidate();
+                self.poll_focus();
+                self.overlay_mode.activity(Instant::now());
+                self.save_settings_now();
+            }
+            if self.pending_hotkey.is_none() && self.hotkey_editor.is_none() {
+                if ui.button(format!("{}: {}", if density.compact { "Key" } else { "Hotkey" }, self.hotkey.label()))
+                    .on_hover_text("Change the shortcut that opens settings").clicked() {
+                    self.hotkey_editor = Some(self.hotkey.label());
+                    self.hotkey_notice = None;
+                    self.overlay_mode.activity(Instant::now());
+                }
+            }
+        });
+
+        if let Some(pending) = &self.pending_hotkey {
+            ui.label(format!("Checking {}…", pending.candidate.label()));
+        } else if self.recording_hotkey {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Press shortcut (Esc cancels)");
+                if ui.button("Cancel").clicked() {
+                    self.recording_hotkey = false;
+                    self.hotkey_notice = None;
+                    self.overlay_mode.activity(Instant::now());
+                }
+            });
+        } else if self.hotkey_editor.is_some() {
+            let mut apply = false;
+            let mut cancel = false;
+            let mut record = false;
+            ui.horizontal_wrapped(|ui| {
+                if let Some(editor) = self.hotkey_editor.as_mut() {
+                    if ui.add(egui::TextEdit::singleline(editor)
+                        .desired_width(density.points(145.0).max(85.0))
+                        .hint_text("Ctrl+Alt+F5")).changed() {
+                        self.overlay_mode.activity(Instant::now());
+                        self.hotkey_notice = None;
+                    }
+                }
+                apply = ui.button("Apply").clicked();
+                record = ui.button("Record").on_hover_text("Press the desired key combination").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+            if cancel {
+                self.hotkey_editor = None;
+                self.hotkey_notice = None;
+                self.overlay_mode.activity(Instant::now());
+            } else if record {
+                self.recording_hotkey = true;
+                self.hotkey_notice = None;
+                self.overlay_mode.activity(Instant::now());
+            } else if apply {
+                match HotkeyConfig::parse(self.hotkey_editor.as_deref().unwrap_or_default()) {
+                    Ok(candidate) => self.begin_hotkey_change(candidate, Instant::now()),
+                    Err(error) => {
+                        self.hotkey_notice = Some(error);
+                        self.overlay_mode.activity(Instant::now());
+                    }
+                }
+            }
+        }
+        if let Some(notice) = &self.hotkey_notice {
+            ui.add(egui::Label::new(RichText::new(notice).small().color(Color32::from_rgb(206, 181, 112))).wrap());
+        } else if self.pending_hotkey.is_none() && !self.global_shortcut_available() && !self.focus_only {
+            ui.add(egui::Label::new(RichText::new("Global hotkey unavailable; double-click to edit.").small().color(Color32::from_rgb(206, 181, 112))).wrap());
+        }
+        if self.focus_only {
+            let warning = match self.focus_tracker.status() {
+                FocusStatus::NoCharacter => Some("Select a Gamelog with a Listener header."),
+                FocusStatus::Unsupported => Some("Focus filter paused: Wayland is unsupported."),
+                FocusStatus::PermissionRequired => Some("Focus filter paused: allow Screen Recording to read window titles."),
+                _ if !self.global_shortcut_available() => Some("Focus filter paused: global hotkey unavailable."),
+                FocusStatus::Unavailable => Some("Active window not detected."),
+                _ => None,
+            };
+            if let Some(warning) = warning {
+                ui.add(egui::Label::new(RichText::new(warning).small().color(Color32::from_rgb(206, 181, 112))).wrap());
+            }
+            #[cfg(target_os = "macos")]
+            if self.focus_tracker.status() == FocusStatus::PermissionRequired && ui.button("Allow window titles").clicked() {
+                let _ = focus::request_permission();
+                self.focus_tracker.invalidate();
+                self.overlay_mode.activity(Instant::now());
+            }
+        }
+    }
+
     fn draw_transparency_controls(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         density: UiDensity,
     ) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let label = if density.compact { "Transparent" } else { "Semi-transparent" };
             if ui.checkbox(&mut self.semi_transparent, label)
                 .on_hover_text("Semi-transparent window").changed() {
@@ -604,13 +838,16 @@ impl EveLogApp {
         // Some compositors expose the drawable size but not the absolute
         // window position. Preserve the size even on those platforms.
         let rect = inner_rect.unwrap_or_else(|| ctx.screen_rect());
-        let size = [rect.width(), rect.height()];
+        let mut size = [rect.width(), rect.height()];
         if !size.iter().all(|value| value.is_finite() && *value > 0.0) {
             return;
         }
         let position = outer_rect
             .map(|rect| [rect.min.x, rect.min.y])
             .filter(|value| value.iter().all(|coordinate| coordinate.is_finite()));
+        if self.overlay_mode.is_editing() {
+            size[1] = self.settings_height.logical_height(size[1]);
+        }
         let geometry = WindowGeometry { position, size };
         self.observe_window_geometry(geometry, now);
 
@@ -794,7 +1031,13 @@ impl EveLogApp {
                 let report = parse_reader(Cursor::new(new_text.as_bytes()), None);
                 match report {
                     Ok(mut report) => {
-                        if report.listener.is_none() {
+                        if let Some(listener) = report.listener.as_ref() {
+                            if let Some(tail) = self.tail.as_mut() {
+                                if tail.expected_character.as_deref().map_or(true, |expected| same_character(listener, expected)) {
+                                    tail.listener = Some(listener.clone());
+                                }
+                            }
+                        } else {
                             report.listener = self.tail.as_ref().and_then(|tail| tail.listener.clone());
                         }
                         if report.stats.combat_lines > 0 {
@@ -933,12 +1176,16 @@ fn geometry_approximately_equal(a: WindowGeometry, b: WindowGeometry) -> bool {
 }
 
 impl eframe::App for EveLogApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_log();
         self.poll_discovery();
         self.track_window_geometry(ctx);
         self.handle_edit_shortcut(ctx);
+        self.poll_focus();
         self.flush_debounced_settings();
+        let hidden = focus::should_hide(self.focus_only, self.overlay_mode.is_editing(),
+            self.global_shortcut_available(), self.focus_tracker.status());
+        self.native_visibility.apply(frame, hidden);
         let density = self.update_ui_density(ctx);
 
         if self.apply_startup_window_settings {
@@ -951,74 +1198,110 @@ impl eframe::App for EveLogApp {
             let panel_alpha = self.panel_alpha();
             let panel_fill = Color32::from_rgba_unmultiplied(3, 3, 5, panel_alpha);
 
-            egui::TopBottomPanel::top("controls")
+            let controls = egui::TopBottomPanel::top("controls")
                 .frame(egui::Frame::default().fill(panel_fill).inner_margin(density.margin(2.0)))
                 .show(ctx, |ui| {
-                    if density.compact {
-                        ui.spacing_mut().slider_width = density.points(64.0).max(36.0);
-                    }
-                    // At small widths use an explicit extra row, rather than
-                    // letting the checkbox/slider pair overflow the wrapped row.
-                    let transparency_fits_inline = ui.available_width() >= density.points(950.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let open_label = if density.compact { "Open" } else { "Open log" };
-                        if ui.button(open_label).on_hover_text("Select active Gamelog").clicked() {
-                            self.choose_log();
+                    // Lay out every control directly; no settings scrollbar.
+                    // Measure the actual child layout even if the native
+                    // viewport has not yet grown to fit it.
+                    ui.vertical(|ui| {
+                        if density.compact {
+                            ui.spacing_mut().slider_width = density.points(64.0).max(36.0);
                         }
+                        // At small widths use an explicit extra row, rather than
+                        // letting the checkbox/slider pair overflow the wrapped row.
+                        let transparency_fits_inline = ui.available_width() >= density.points(950.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let open_label = if density.compact { "Open" } else { "Open log" };
+                            if ui.button(open_label).on_hover_text("Select active Gamelog").clicked() {
+                                self.choose_log();
+                            }
 
-                        let slider = egui::Slider::new(&mut self.stale_window_minutes, 1.0..=15.0);
-                        let slider = if density.compact {
-                            slider.text("Hide").suffix("m")
-                        } else {
-                            slider.text("Hide (min)")
-                        };
-                        let slider_response = ui.add_sized(
-                            [density.points(if density.compact { 105.0 } else { 142.0 }), density.points(20.0).max(12.0)],
-                            slider,
-                        ).on_hover_text("Hide attackers after this many minutes");
-                        if slider_response.changed() {
-                            self.mark_settings_dirty();
-                        }
+                            let slider = egui::Slider::new(&mut self.stale_window_minutes, 1.0..=15.0);
+                            let slider = if density.compact {
+                                slider.text("Hide").suffix("m")
+                            } else {
+                                slider.text("Hide (min)")
+                            };
+                            let slider_response = ui.add_sized(
+                                [density.points(if density.compact { 105.0 } else { 142.0 }), density.points(20.0).max(12.0)],
+                                slider,
+                            ).on_hover_text("Hide attackers after this many minutes");
+                            if slider_response.changed() {
+                                self.mark_settings_dirty();
+                            }
 
-                        let damage_label = if density.compact { "Reset dmg" } else { "Damage reset" };
-                        let damage_slider = egui::Slider::new(
-                            &mut self.damage_reset_seconds,
-                            MIN_DAMAGE_RESET_SECS..=MAX_DAMAGE_RESET_SECS,
-                        ).suffix("s").text(damage_label);
-                        if ui.add_sized(
-                            [density.points(if density.compact { 114.0 } else { 190.0 }), density.points(20.0).max(12.0)],
-                            damage_slider,
-                        ).on_hover_text("Reset all damage percentages after this many seconds without incoming damage (10–300)").changed() {
-                            self.damage_session.expire(utc_now_millis(), self.damage_reset_seconds);
-                            self.mark_settings_dirty();
-                        }
+                            let damage_label = if density.compact { "Reset dmg" } else { "Damage reset" };
+                            let damage_slider = egui::Slider::new(
+                                &mut self.damage_reset_seconds,
+                                MIN_DAMAGE_RESET_SECS..=MAX_DAMAGE_RESET_SECS,
+                            ).suffix("s").text(damage_label);
+                            if ui.add_sized(
+                                [density.points(if density.compact { 114.0 } else { 190.0 }), density.points(20.0).max(12.0)],
+                                damage_slider,
+                            ).on_hover_text("Reset all damage percentages after this many seconds without incoming damage (10–300)").changed() {
+                                self.damage_session.expire(utc_now_millis(), self.damage_reset_seconds);
+                                self.mark_settings_dirty();
+                            }
 
-                        let sort_label = if density.compact { "Sort %" } else { "Sort by damage" };
-                        if ui.checkbox(&mut self.sort_by_damage, sort_label)
-                            .on_hover_text("Highest incoming damage share first").changed() {
-                            self.overlay_mode.activity(Instant::now());
-                            self.save_settings_now();
-                        }
+                            let sort_label = if density.compact { "Sort %" } else { "Sort by damage" };
+                            if ui.checkbox(&mut self.sort_by_damage, sort_label)
+                                .on_hover_text("Highest incoming damage share first").changed() {
+                                self.overlay_mode.activity(Instant::now());
+                                self.save_settings_now();
+                            }
 
-                        let top_label = if density.compact { "On top" } else { "Always on top" };
-                        if ui.checkbox(&mut self.always_on_top, top_label)
-                            .on_hover_text("Keep the settings window on top; the overlay is always on top").changed() {
-                            self.overlay_mode.activity(Instant::now());
-                            self.apply_window_level(ctx);
-                            self.save_settings_now();
-                        }
+                            let top_label = if density.compact { "On top" } else { "Always on top" };
+                            if ui.checkbox(&mut self.always_on_top, top_label)
+                                .on_hover_text("Keep the settings window on top; the overlay is always on top").changed() {
+                                self.overlay_mode.activity(Instant::now());
+                                self.apply_window_level(ctx);
+                                self.save_settings_now();
+                            }
 
-                        if transparency_fits_inline {
+                            if transparency_fits_inline {
+                                self.draw_transparency_controls(ui, ctx, density);
+                            }
+                        });
+                        if !transparency_fits_inline {
                             self.draw_transparency_controls(ui, ctx, density);
                         }
-                    });
-                    if !transparency_fits_inline {
-                        self.draw_transparency_controls(ui, ctx, density);
-                    }
+                        self.draw_focus_and_hotkey_controls(ui, density);
+                    }).response.rect.height()
                 });
+            let required_height = controls.inner + 2.0 * density.points(2.0).round()
+                + density.points(28.0).max(24.0);
+            let rect = ctx.screen_rect();
+            let adjustment = self.settings_height.adjust(rect.height(), required_height);
+            if let Some(minimum) = adjustment.minimum {
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+                    egui::vec2(MIN_WINDOW_SIZE[0], minimum)
+                ));
+            }
+            if let Some(height) = adjustment.expand_to {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                    egui::vec2(rect.width(), height)
+                ));
+                // A programmatic expansion must not restart the idle timer
+                // or overwrite the user's saved overlay geometry.
+                self.geometry_settle_until = Some(Instant::now() + Duration::from_millis(300));
+                ctx.request_repaint();
+            }
         }
 
-        let panel_alpha = self.panel_alpha();
+        // Keep the window mapped, but render an explicitly transparent,
+        // empty viewport. Do not write the temporary 100% into the profile.
+        // On macOS the native opacity override also removes stale outlines.
+        if hidden {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::default()
+                    .fill(Color32::from_rgba_unmultiplied(0, 0, 0, self.effective_panel_alpha(true))))
+                .show(ctx, |_| {});
+            ctx.request_repaint_after(Duration::from_millis(150));
+            return;
+        }
+
+        let panel_alpha = self.effective_panel_alpha(false);
         egui::CentralPanel::default()
             .frame(egui::Frame::default()
                 .fill(Color32::from_rgba_unmultiplied(3, 3, 5, panel_alpha))
@@ -1032,24 +1315,22 @@ impl eframe::App for EveLogApp {
                 }
 
                 if self.tail.is_none() {
-                    let character_hint;
                     let hint = if let Some(character) = self.settings_store.character() {
-                        character_hint = if self.log_directory.is_some() {
+                        if self.log_directory.is_some() {
                             format!("Waiting for Gamelog: {character}")
                         } else {
                             format!("Open a Gamelog to set the folder for {character}")
-                        };
-                        character_hint.as_str()
+                        }
                     } else if !self.overlay_mode.is_editing() {
                         if self.global_shortcut_available() {
-                            "No log selected. Ctrl+Shift+0 to edit."
+                            format!("No log selected. {} to edit.", self.hotkey.label())
                         } else {
-                            "No log selected. Double-click to edit."
+                            "No log selected. Double-click to edit.".to_owned()
                         }
                     } else if density.compact {
-                        "Open the active Gamelog."
+                        "Open the active Gamelog.".to_owned()
                     } else {
-                        "Select the active Gamelog to start monitoring new entries."
+                        "Select the active Gamelog to start monitoring new entries.".to_owned()
                     };
                     ui.add(egui::Label::new(
                         RichText::new(hint).color(Color32::from_gray(150))
@@ -1091,6 +1372,8 @@ impl eframe::App for EveLogApp {
             self.overlay_mode.activity(now);
         }
         if self.overlay_mode.expire(now) {
+            self.hotkey_editor = None;
+            self.recording_hotkey = false;
             self.apply_window_mode(ctx);
         } else if let Some(seconds) = self.overlay_mode.seconds_left(now) {
             draw_edit_countdown(ctx, seconds, density);
@@ -1954,6 +2237,48 @@ mod tests {
     }
 
     #[test]
+    fn hotkey_and_focus_filter_settings_round_trip_and_migrate() {
+        let old: AppSettings = serde_json::from_str(r#"{"semi_transparent":true}"#).unwrap();
+        assert_eq!(old.hotkey, HotkeyConfig::default());
+        assert!(!old.focus_only);
+        assert!(old.auto_overlay);
+        let app = EveLogApp::new(AppSettings {
+            hotkey: HotkeyConfig::parse("Ctrl+Alt+F5").unwrap(),
+            focus_only: true, auto_overlay: false, ..AppSettings::default()
+        });
+        let saved = serde_json::to_string(&app.current_settings()).unwrap();
+        let restored: AppSettings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.hotkey.label(), "Ctrl+Alt+F5");
+        assert!(restored.focus_only);
+        assert!(!restored.auto_overlay);
+        assert!(!app.overlay_mode.auto_overlay());
+        assert!(app.overlay_mode.is_editing());
+        assert_eq!(app.overlay_mode.seconds_left(Instant::now()), None);
+    }
+
+    #[test]
+    fn focus_target_uses_profile_name_or_manual_log_listener() {
+        let root = std::env::temp_dir().join(format!(
+            "eve-focus-target-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("manual.log");
+        std::fs::write(&path, "Gamelog\nListener: Alpha Pilot\nSession Started: 2026.12.17 00:01:00\n").unwrap();
+        let mut default = EveLogApp::new(AppSettings::default());
+        assert_eq!(default.focus_character(), None);
+        default.start_monitoring(path);
+        assert_eq!(default.focus_character(), Some("Alpha Pilot"));
+
+        let store = SettingsStore::for_test(root.clone(), Some("Beta Pilot"));
+        let named = EveLogApp::new_with_store(store.load(), store, 0);
+        assert_eq!(named.focus_character(), Some("Beta Pilot"));
+        drop(named);
+        drop(default);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn settings_change_restarts_edit_timeout() {
         let mut app = EveLogApp::new(AppSettings::default());
         let start = Instant::now() - Duration::from_secs(6);
@@ -2004,6 +2329,26 @@ mod tests {
         assert_eq!(app.overlay_mode.seconds_left(moved_at), Some(7));
         app.pending_geometry = None;
         app.geometry_dirty_since = None;
+    }
+
+    #[test]
+    fn focus_hiding_overrides_opacity_without_changing_the_profile() {
+        for enabled in [false, true] {
+            for percent in [0, 28, 67, 100] {
+                let app = EveLogApp::new(AppSettings {
+                    semi_transparent: enabled,
+                    transparency_percent: percent,
+                    ..AppSettings::default()
+                });
+                let expected_visible = app.panel_alpha();
+                assert_eq!(app.effective_panel_alpha(false), expected_visible);
+                assert_eq!(app.effective_panel_alpha(true), 0);
+                assert_eq!(app.effective_panel_alpha(false), expected_visible);
+                let settings = app.current_settings();
+                assert_eq!(settings.semi_transparent, enabled);
+                assert_eq!(settings.transparency_percent, percent);
+            }
+        }
     }
 
     #[test]

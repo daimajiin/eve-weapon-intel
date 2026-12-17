@@ -60,8 +60,8 @@ ordinary builds do not need Python or Pillow for icon creation.
 
 1. Start EVE Online and enable combat logging.
 2. Launch EVE Weapon Intel, click **Open log** and choose the active Gamelog.
-3. After seven seconds of edit inactivity, the window becomes a borderless
-   overlay. Press **Ctrl+Shift+0** to reopen settings. If global shortcut
+3. With **Auto overlay** enabled (the default), after seven seconds of edit inactivity, the window becomes a borderless
+   overlay. Press **Ctrl+Shift+0** (default, configurable) to reopen settings. If global shortcut
    registration is unavailable, double-click the interactive fallback overlay.
 
 The application begins monitoring at the end of the chosen file. It ignores
@@ -137,12 +137,96 @@ The filename may contain a character ID rather than the nickname.
   If the start time is unknown or the file was already monitored, open at EOF.
 - Other characters' logs are never selected for the named profile. An empty
   directory or missing matching file is retried at the same interval.
-- The global Ctrl+Shift+0 shortcut opens settings in all running instances.
-  One instance registers the shortcut and relays the event to the others
-  over local loopback UDP (port 47382). This channel carries only shortcut
-  and keepalive messages, never logs or character data. If the owner exits,
-  another instance can take over. When the shared shortcut is unavailable,
-  overlays fall back to normal mouse input and double-click to reopen.
+- Instances using the same global shortcut share its registration. One
+  instance registers it and relays the event to the others over local
+  loopback UDP. Instances with different shortcuts use separate groups.
+  The default combo retains port 47382; custom combos use a dedicated port
+  in the 48000–48927 range. No log or character data is sent. If the owner
+  exits, another instance can take over. When the shared shortcut is
+  unavailable, overlays fall back to normal mouse input and double-click
+  to reopen.
+
+## Complete focus-only hiding (0.6.15)
+
+Outside the associated character's focused game window, the focus filter
+temporarily renders a fully transparent, empty viewport even when the
+saved transparency is less than 100% or semi-transparency is disabled.
+On macOS, the native AppKit window's alpha is also set to zero and its
+shadow disabled while hidden, to remove the residual outline a compositor
+can show around a previously translucent window. When the character
+regains focus or settings reopen, native opacity and the previous shadow
+are restored and the saved background percentage is rendered normally.
+This temporary override never changes the profile. The window stays mapped
+rather than minimizing, and the existing repaint, log and hotkey polling
+continue. Windows and Linux retain per-pixel transparent rendering.
+
+## Optional automatic overlay and scroll-free settings (0.6.14)
+
+The **Auto overlay** checkbox controls whether the application switches
+to the borderless, click-through overlay after seven seconds of editing
+inactivity. It is enabled by default, including when migrating older
+settings. Uncheck it to keep the normal decorated window and all settings
+visible indefinitely, with no countdown. The saved setting is independent
+for each character profile. Checking it again starts a fresh seven-second
+countdown; activity continues to reset that countdown as before.
+
+All settings are laid out directly in wrapping rows without a scrollbar.
+When a compact window cannot fit the controls (including the shortcut
+editor or a platform warning), its minimum height is temporarily increased
+to fit them. Automatic expansion does not overwrite the preferred overlay
+height; switching back to overlay mode restores that height and the normal
+180 × 140 minimum. Actual user-driven resize and movement are saved as
+before. A native window manager may impose its own size limits. Only the
+attacker list remains scrollable.
+
+## Configurable hotkey and character-focus visibility (0.6.13)
+
+Open settings with the existing shortcut (default **Ctrl+Shift+0**).
+Click the **Hotkey** button, enter a combination such as `Ctrl+Alt+F5`,
+or choose **Record** and press the keys, then click **Apply**.
+The binding is saved in the current profile, and new profiles inherit
+the default profile's binding. Supported main keys include letters,
+digits, F1–F12, arrows, Space and navigation keys. Ordinary keys require
+a modifier; function keys may be used alone. Choose combinations that
+do not interfere with game commands or other applications.
+
+If a new global registration cannot be confirmed and the old one was
+working, the previous saved binding is restored. A shared registration
+may take up to three seconds to confirm. If no global shortcut is
+available, the focused local shortcut or double-click fallback remains
+available. Editing a binding does not affect other profiles.
+
+Enable **Only active EVE** (compact label **Focus only**) to make the
+combat overlay visually disappear whenever the active native window is
+not the corresponding character's EVE game window. Character identity
+comes from the launch nickname, or the selected Gamelog's Listener header
+in the default profile. The comparison uses the full character name in
+titles such as `EVE - Alpha Pilot`, ignoring case; similar nicknames never
+match solely by substring. Focus is checked approximately every 150 ms.
+
+Monitoring, damage percentages, log switching and the global shortcut
+continue while the overlay is hidden. Settings mode is always visible.
+The window remains transparent and click-through outside the game rather
+than being minimized, so focus checks and hotkeys continue to run.
+
+Platform notes:
+- Windows and Linux X11 use the operating system's foreground-window
+  information. Native Wayland is not supported by this focus/hotkey
+  implementation.
+- macOS requires Screen Recording permission for reading other
+  applications' window titles. Click **Allow window titles** in settings
+  or enable it in System Settings → Privacy & Security → Screen & System
+  Audio Recording (the name differs on older macOS). Restart the utility
+  if macOS requires it. This application does not capture screen pixels.
+- If permission is missing, a character cannot be identified, the
+  platform is unsupported, or the recovery hotkey is unavailable, the
+  focus filter is paused and the overlay remains recoverable. The settings
+  panel explains the condition. An inconclusive foreground lookup on a
+  supported, recoverable setup hides the combat content until a match
+  returns.
+
+The current native game-window title is not persisted or sent anywhere.
+
 
 ## Encounter damage share (0.6.11)
 
@@ -212,8 +296,8 @@ recognized size terminology. No additional event history is displayed or saved.
 In overlay mode, native mouse hit testing is disabled when the global shortcut
 is successfully registered or available through the running shortcut owner. Clicks and mouse-wheel input go to the window
 behind the overlay, regardless of the chosen background transparency. Press
-**Ctrl+Shift+0** to restore normal mouse input, the title bar and settings.
-After the seven-second edit inactivity timer, click-through is reenabled.
+the configured hotkey (default **Ctrl+Shift+0**) to restore normal mouse input, the title bar and settings.
+When Auto overlay is enabled, click-through is reenabled after the seven-second edit inactivity timer.
 
 If global registration fails (for example on native Wayland or because the
 shortcut is taken), the overlay stays mouse-interactive so it can always be
@@ -225,11 +309,11 @@ Actual hit-testing support depends on the native window manager.
 ## Overlay mode (0.6.5)
 
 - On startup the normal decorated window opens in edit mode, so a log can be
-  selected. After seven seconds without editing activity, the title bar and
-  toolbar disappear. Only the combat monitor remains, always on top where the
+  selected. With Auto overlay enabled, after seven seconds without editing
+  activity, the title bar and toolbar disappear. Only the combat monitor remains, always on top where the
   window manager allows it. The overlay passes mouse input through when a
   global shortcut is registered (see above).
-- Press **Ctrl+Shift+0** to restore the normal title bar, controls, movement
+- Press the configured hotkey (default **Ctrl+Shift+0**) to restore the normal title bar, controls, movement
   and resizing. The visible counter in the center of the application window
   shows 7, 6, 5, ..., 1. Changing a setting, moving/resizing, choosing a log,
   or actively manipulating a control restarts the full seven seconds. New
@@ -281,8 +365,9 @@ inactivity removal are unchanged.
 
 ## Compact window (0.6.2)
 
-Resize the window using its edges. The minimum inner size is now 180 × 140
-logical points (the operating system may enforce a larger decorated window).
+Resize the window using its edges. The base minimum inner size is 180 × 140
+logical points. Edit mode temporarily reserves enough height for the
+scroll-free settings (the operating system may enforce a larger decorated window).
 At smaller widths and heights, the content font, controls, card margins and
 spacing automatically scale down to 60% of their normal dimensions, with a
 readability floor for text. At normal sizes the original design returns.
@@ -372,7 +457,7 @@ On Ubuntu/Debian, install the GUI build dependencies:
 ```sh
 sudo apt-get update
 sudo apt-get install -y build-essential pkg-config libx11-dev libx11-xcb-dev \
-  libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+  libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev \
   libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxrandr-dev \
   libxi-dev libxcursor-dev libxinerama-dev libgl1-mesa-dev libegl1-mesa-dev \
   libdbus-1-dev libgtk-3-dev
@@ -403,7 +488,7 @@ requests, version tags, and manual dispatch from **Actions → Build and release
    Windows x64, macOS ARM64, and Linux x64.
 3. Package the GUI and CLI for each target, then upload the packages as Actions
    artifacts (14-day retention).
-4. On a pushed version tag such as `v0.6.12`, publish a GitHub Release only after
+4. On a pushed version tag such as `v0.6.15`, publish a GitHub Release only after
    all platform builds succeed. The tag must match the Cargo package version.
    Release assets include the three independent archives and SHA-256 checksums.
 
@@ -433,7 +518,9 @@ src/locale.rs               Localized phrase and terminology adapters
 src/encoding.rs             UTF-8 and UTF-16 decoding
 src/type_catalog.rs         Offline names and hull lookup
 src/overlay.rs              Seven-second edit inactivity clock
-src/hotkey.rs               Global desktop shortcut and local multi-instance relay
+src/hotkey.rs               Configurable global shortcut and per-combo local relay
+src/focus.rs                Native foreground-window title filtering
+src/native_visibility.rs    Temporary macOS window opacity and shadow override
 src/profiles.rs             Default and per-character settings
 src/log_discovery.rs        Background character-specific log discovery
 src/neutralizer.rs          Timestamp-based neutralizer count estimates

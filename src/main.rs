@@ -3,6 +3,8 @@
 mod app;
 mod damage;
 mod fonts;
+mod focus;
+mod native_visibility;
 mod hotkey;
 mod profiles;
 mod log_discovery;
