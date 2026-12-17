@@ -3,9 +3,11 @@ use crate::ui_layout::{normalize_window_size, scaled_style, UiDensity, SettingsH
 use crate::hotkey::{self, local_shortcut_pressed, HotkeyConfig, SharedShortcut};
 use crate::focus::{self, FocusStatus, FocusTracker};
 use crate::native_visibility::NativeVisibility;
+use crate::outgoing::OutgoingMonitor;
+use crate::outgoing_window::{HitPalette, OutgoingWindow, OutgoingWindowSettings, WindowAppearance};
 use crate::overlay::OverlayMode;
 use crate::profiles::{same_character, SettingsStore};
-use crate::log_discovery::{is_newer_than, read_header, LogDiscovery};
+use crate::log_discovery::{default_log_directories, is_newer_than, read_header, LogDiscovery};
 use crate::damage::{DamageSession, DamageSource, utc_now_millis,
     DEFAULT_DAMAGE_RESET_SECS, MIN_DAMAGE_RESET_SECS, MAX_DAMAGE_RESET_SECS};
 use crate::neutralizer::{NeutralizerCounter, observation_window_ms, timestamp_millis};
@@ -40,6 +42,10 @@ pub struct AppSettings {
     pub hotkey: HotkeyConfig,
     pub focus_only: bool,
     pub auto_overlay: bool,
+    pub show_outgoing: bool,
+    pub outgoing_newest_left: bool,
+    pub outgoing_hit_palette: HitPalette,
+    pub outgoing_window: OutgoingWindowSettings,
     pub log_directory: Option<PathBuf>,
     pub always_on_top: bool,
     pub semi_transparent: bool,
@@ -58,6 +64,10 @@ impl Default for AppSettings {
             hotkey: HotkeyConfig::default(),
             focus_only: false,
             auto_overlay: true,
+            show_outgoing: false,
+            outgoing_newest_left: false,
+            outgoing_hit_palette: HitPalette::default(),
+            outgoing_window: OutgoingWindowSettings::default(),
             log_directory: None,
             always_on_top: false,
             semi_transparent: false,
@@ -79,7 +89,11 @@ impl AppSettings {
         self.damage_reset_seconds = self.damage_reset_seconds.clamp(MIN_DAMAGE_RESET_SECS, MAX_DAMAGE_RESET_SECS);
         self.transparency_percent = self.transparency_percent.min(MAX_TRANSPARENCY_PERCENT);
 
+        if self.log_directory.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+            self.log_directory = None;
+        }
         self.window_size = normalize_window_size(self.window_size);
+        self.outgoing_window = self.outgoing_window.normalized();
         if !self.hotkey.valid() {
             self.hotkey = HotkeyConfig::default();
         }
@@ -368,6 +382,7 @@ struct PendingHotkey {
 pub struct EveLogApp {
     settings_store: SettingsStore,
     log_directory: Option<PathBuf>,
+    default_log_directories: Vec<PathBuf>,
     sort_by_damage: bool,
     hotkey: HotkeyConfig,
     hotkey_editor: Option<String>,
@@ -377,6 +392,11 @@ pub struct EveLogApp {
     focus_only: bool,
     focus_tracker: FocusTracker,
     native_visibility: NativeVisibility,
+    show_outgoing: bool,
+    outgoing_newest_left: bool,
+    outgoing_hit_palette: HitPalette,
+    outgoing: OutgoingMonitor,
+    outgoing_window: OutgoingWindow,
     discovery: LogDiscovery,
     monitored_paths: HashSet<PathBuf>,
     launch_ms: i64,
@@ -427,6 +447,7 @@ impl EveLogApp {
         Self {
             settings_store,
             log_directory: settings.log_directory,
+            default_log_directories: default_log_directories(),
             sort_by_damage: settings.sort_by_damage,
             hotkey: settings.hotkey,
             hotkey_editor: None,
@@ -436,6 +457,11 @@ impl EveLogApp {
             focus_only: settings.focus_only,
             focus_tracker: FocusTracker::default(),
             native_visibility: NativeVisibility::default(),
+            show_outgoing: settings.show_outgoing,
+            outgoing_newest_left: settings.outgoing_newest_left,
+            outgoing_hit_palette: settings.outgoing_hit_palette,
+            outgoing: OutgoingMonitor::default(),
+            outgoing_window: OutgoingWindow::new(settings.outgoing_window),
             discovery: LogDiscovery::default(),
             monitored_paths: HashSet::new(),
             launch_ms,
@@ -635,6 +661,10 @@ impl EveLogApp {
             hotkey: self.hotkey,
             focus_only: self.focus_only,
             auto_overlay: self.overlay_mode.auto_overlay(),
+            show_outgoing: self.show_outgoing,
+            outgoing_newest_left: self.outgoing_newest_left,
+            outgoing_hit_palette: self.outgoing_hit_palette,
+            outgoing_window: self.outgoing_window.settings(),
             log_directory: self.log_directory.clone(),
             always_on_top: self.always_on_top,
             semi_transparent: self.semi_transparent,
@@ -681,6 +711,46 @@ impl EveLogApp {
         }
     }
 
+    fn show_outgoing_window(&mut self, ctx: &egui::Context, hidden: bool) {
+        if !self.show_outgoing || hidden {
+            // Omitting the child viewport removes its native window entirely;
+            // the root remains mapped and can recreate it on focus return.
+            self.outgoing_window.suspend();
+            return;
+        }
+        let editing = self.overlay_mode.is_editing();
+        let appearance = WindowAppearance {
+            editing,
+            always_on_top: self.always_on_top,
+            passthrough: self.overlay_mode.mouse_passthrough(self.global_shortcut_available()),
+            alpha: self.effective_panel_alpha(false),
+            newest_left: self.outgoing_newest_left,
+            hit_palette: self.outgoing_hit_palette,
+            hotkey: self.hotkey,
+        };
+        let title = self.settings_store.character().map_or_else(
+            || "Outgoing".to_owned(), |name| format!("Outgoing — {name}"));
+        let result = self.outgoing_window.show(ctx, &self.outgoing, appearance, &title);
+        let now = Instant::now();
+        if result.geometry_changed {
+            // Persist only after actual geometry changes, like the existing
+            // settings; the same activity resets the shared idle timer.
+            self.mark_settings_dirty();
+        }
+        if result.interacting {
+            self.overlay_mode.activity(now);
+        }
+        if result.open_settings && self.overlay_mode.open_settings(now) {
+            self.apply_window_mode(ctx);
+        }
+        if result.close_requested {
+            self.show_outgoing = false;
+            self.outgoing_window.suspend();
+            self.overlay_mode.activity(now);
+            self.save_settings_now();
+        }
+    }
+
     fn focus_character(&self) -> Option<&str> {
         self.settings_store.character().or_else(||
             self.tail.as_ref().and_then(|tail| tail.listener.as_deref()))
@@ -699,6 +769,17 @@ impl EveLogApp {
                 self.overlay_mode.set_auto_overlay(auto_overlay, Instant::now());
                 self.save_settings_now();
             }
+            if ui.checkbox(&mut self.show_outgoing, "Outgoing")
+                .on_hover_text("Show a separate window with your last seven turret shots and five neutralizations").changed() {
+                self.overlay_mode.activity(Instant::now());
+                self.save_settings_now();
+            }
+            let newest_label = if density.compact { "New left" } else { "Newest on left" };
+            if ui.checkbox(&mut self.outgoing_newest_left, newest_label)
+                .on_hover_text("On: newest hits and neutralizations appear on the left. Off: newest on the right.").changed() {
+                self.overlay_mode.activity(Instant::now());
+                self.save_settings_now();
+            }
             let label = if density.compact { "Focus only" } else { "Only active EVE" };
             if ui.checkbox(&mut self.focus_only, label)
                 .on_hover_text("Show the overlay only when the game window of this character has focus").changed() {
@@ -715,6 +796,28 @@ impl EveLogApp {
                     self.overlay_mode.activity(Instant::now());
                 }
             }
+        });
+
+        // A separate wrapped row fits even the narrow settings window. The
+        // swatches match the actual outgoing hit colors, from worst to best.
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Hit colors");
+            let previous = self.outgoing_hit_palette;
+            let response = egui::ComboBox::from_id_salt("outgoing_hit_palette")
+                .selected_text(previous.label())
+                .width(density.points(92.0))
+                .show_ui(ui, |ui| {
+                    for palette in HitPalette::ALL {
+                        ui.selectable_value(&mut self.outgoing_hit_palette, palette, palette.label());
+                    }
+                }).response;
+            if response.clicked() || self.outgoing_hit_palette != previous {
+                self.overlay_mode.activity(Instant::now());
+            }
+            if self.outgoing_hit_palette != previous {
+                self.save_settings_now();
+            }
+            self.outgoing_hit_palette.draw_preview(ui, density.points(10.0));
         });
 
         if let Some(pending) = &self.pending_hotkey {
@@ -921,7 +1024,8 @@ impl EveLogApp {
         let mut dialog = rfd::FileDialog::new()
             .set_title("Select the active EVE Online Gamelog")
             .add_filter("EVE Gamelog", &["txt", "log"]);
-        if let Some(directory) = &self.log_directory {
+        if let Some(directory) = self.log_directory.as_ref()
+            .or_else(|| self.default_log_directories.iter().find(|p| p.is_dir())) {
             dialog = dialog.set_directory(directory.clone());
         }
         if let Some(path) = dialog.pick_file() {
@@ -959,6 +1063,7 @@ impl EveLogApp {
         self.tail = None;
         self.attackers.clear();
         self.damage_session.clear();
+        self.outgoing.clear();
         self.next_priority_order = 0;
         self.error = None;
         self.waiting_for_new_lines = true;
@@ -984,11 +1089,15 @@ impl EveLogApp {
     }
 
     fn poll_discovery(&mut self) {
-        let (Some(directory), Some(character)) = (&self.log_directory, self.settings_store.character()) else {
+        let Some(character) = self.settings_store.character() else {
             return;
         };
+        let allow_missing = self.log_directory.is_none();
+        let directories = self.log_directory.as_ref().map(std::slice::from_ref)
+            .unwrap_or(self.default_log_directories.as_slice());
+        if directories.is_empty() { return; }
         let current = self.tail.as_ref().map(|tail| tail.path.as_path());
-        let result = self.discovery.poll(Instant::now(), directory, character, current);
+        let result = self.discovery.poll(Instant::now(), directories, allow_missing, character, current);
         match result {
             Some(Ok(Some(path))) => {
                 if self.tail.as_ref().is_some_and(|tail|
@@ -1070,6 +1179,9 @@ impl EveLogApp {
     }
 
     fn apply_new_events_at(&mut self, report: &ParseReport, now_ms: i64) {
+        // Both views consume the same parsed batch; the secondary window does
+        // not run another parser or open its own Gamelog.
+        self.outgoing.apply(report, now_ms);
         self.expire_old_attackers();
         let now = Instant::now();
         let mut updates = build_attacker_updates(report);
@@ -1179,6 +1291,9 @@ impl eframe::App for EveLogApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_log();
         self.poll_discovery();
+        // Clear idle rows even when no new log bytes arrived, regardless of
+        // whether either native overlay is currently visible.
+        self.outgoing.expire(utc_now_millis());
         self.track_window_geometry(ctx);
         self.handle_edit_shortcut(ctx);
         self.poll_focus();
@@ -1289,6 +1404,8 @@ impl eframe::App for EveLogApp {
             }
         }
 
+        self.show_outgoing_window(ctx, hidden);
+
         // Keep the window mapped, but render an explicitly transparent,
         // empty viewport. Do not write the temporary 100% into the profile.
         // On macOS the native opacity override also removes stale outlines.
@@ -1318,6 +1435,8 @@ impl eframe::App for EveLogApp {
                     let hint = if let Some(character) = self.settings_store.character() {
                         if self.log_directory.is_some() {
                             format!("Waiting for Gamelog: {character}")
+                        } else if !self.default_log_directories.is_empty() {
+                            format!("Searching Gamelogs: {character}")
                         } else {
                             format!("Open a Gamelog to set the folder for {character}")
                         }
@@ -2237,6 +2356,33 @@ mod tests {
     }
 
     #[test]
+    fn named_profile_without_config_searches_default_dirs() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let root = std::env::temp_dir().join(format!("eve-default-discovery-{}-{}",
+            std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
+        let directory = root.join("Documents/EVE/logs/Gamelogs");
+        std::fs::create_dir_all(&directory).unwrap();
+        let log = directory.join("alpha.txt");
+        std::fs::write(&log, "Gamelog\nListener: Alpha Pilot\nSession Started: 2026.12.17 00:00:00\n").unwrap();
+        let store = SettingsStore::for_test(root.clone(), Some("Alpha Pilot"));
+        let settings = store.load();
+        assert!(settings.log_directory.is_none());
+        let mut app = EveLogApp::new_with_store(settings, store, utc_now_millis());
+        app.default_log_directories = vec![root.join("missing"), directory];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.tail.is_none() && Instant::now() < deadline {
+            app.poll_discovery();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let expected = std::fs::canonicalize(log).unwrap();
+        assert_eq!(app.tail.as_ref().map(|tail| tail.path.as_path()), Some(expected.as_path()));
+        // Default discovery never replaces the explicit folder preference.
+        assert!(app.current_settings().log_directory.is_none());
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn hotkey_and_focus_filter_settings_round_trip_and_migrate() {
         let old: AppSettings = serde_json::from_str(r#"{"semi_transparent":true}"#).unwrap();
         assert_eq!(old.hotkey, HotkeyConfig::default());
@@ -2329,6 +2475,36 @@ mod tests {
         assert_eq!(app.overlay_mode.seconds_left(moved_at), Some(7));
         app.pending_geometry = None;
         app.geometry_dirty_since = None;
+    }
+
+    #[test]
+    fn outgoing_panel_settings_migrate_and_persist_independent_geometry() {
+        let old: AppSettings = serde_json::from_str(r#"{"semi_transparent":true}"#).unwrap();
+        assert!(!old.show_outgoing);
+        assert!(!old.outgoing_newest_left);
+        assert_eq!(old.outgoing_hit_palette, HitPalette::Rarity);
+        let empty_path: AppSettings = serde_json::from_str(r#"{"log_directory":""}"#).unwrap();
+        assert!(empty_path.normalized().log_directory.is_none());
+        let app = EveLogApp::new(AppSettings {
+            show_outgoing: true,
+            outgoing_newest_left: true,
+            outgoing_hit_palette: HitPalette::Amber,
+            outgoing_window: OutgoingWindowSettings {
+                position: Some([10.0, 20.0]),
+                size: [110.0, 26.0],
+            },
+            window_size: [240.0, 180.0],
+            ..AppSettings::default()
+        });
+        let saved: AppSettings = serde_json::from_str(
+            &serde_json::to_string(&app.current_settings()).unwrap()
+        ).unwrap();
+        assert!(saved.show_outgoing);
+        assert!(saved.outgoing_newest_left);
+        assert_eq!(saved.outgoing_hit_palette, HitPalette::Amber);
+        assert_eq!(saved.outgoing_window.position, Some([10.0, 20.0]));
+        assert_eq!(saved.outgoing_window.size, [110.0, 26.0]);
+        assert_eq!(saved.window_size, [240.0, 180.0]);
     }
 
     #[test]

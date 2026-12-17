@@ -84,10 +84,11 @@ Character profiles can automatically find and switch logs (see below).
 ## Character profiles and automatic Gamelog discovery (0.6.12)
 
 Start the utility without arguments for the default profile. Select a Gamelog
-manually once using **Open log**: its parent directory is saved in
-`settings.json` together with the other default preferences. No directory is
-guessed or hardcoded. Then launch the utility with the character's nickname as
-one quoted command-line argument (or use `--character "Character Name"`).
+manually using **Open log**: its parent directory is saved in
+`settings.json` together with the other default preferences. For automatic
+discovery, launch the utility with the character's nickname as one quoted
+command-line argument (or use `--character "Character Name"`). Since 0.6.17,
+manual folder configuration is optional when using a named profile.
 
 Windows (PowerShell):
 
@@ -111,6 +112,8 @@ Linux:
 ```
 
 From source, use `cargo run --release -- "Alpha Pilot"`.
+The main window title is `EVEWM` without arguments, or
+`EVEWM - Alpha Pilot` when launched with the character name.
 Each character gets an independent file in `profiles/character-<name>.json`
 inside the existing OS-specific configuration directory. The name is
 case-normalized and unsafe filename bytes are percent-encoded. On first
@@ -145,6 +148,88 @@ The filename may contain a character ID rather than the nickname.
   exits, another instance can take over. When the shared shortcut is
   unavailable, overlays fall back to normal mouse input and double-click
   to reopen.
+
+## Default Gamelog directories (0.6.17)
+
+When the profile has no configured log directory (including no inherited
+directory), automatic character discovery checks these standard locations:
+
+- Windows: the system's Documents folder, including redirected folders
+  such as OneDrive, and `%USERPROFILE%\Documents\EVE\logs\Gamelogs`.
+  Both candidates use the `EVE\logs\Gamelogs` suffix.
+- macOS: `~/Documents/EVE/logs/Gamelogs` and the system-resolved Documents
+  folder with the same suffix.
+- Linux: the resolved Documents folder and `~/Documents/EVE/logs/Gamelogs`,
+  plus standard Steam/Proton (app ID 8500, including Flatpak) and Wine
+  prefixes (`WINEPREFIX` or `~/.wine`).
+
+The scanner checks the candidate folders together and selects the newest
+matching Gamelog by modification time. Missing candidate folders are skipped
+and symlink aliases of existing directories are deduplicated. New files are
+checked every 15 seconds, including if EVE creates a folder after startup.
+A manually configured folder always takes precedence; auto-discovery does
+not overwrite that setting. For custom Steam libraries, Wine user directories
+or other locations, select a log manually. Without a character argument,
+the file picker opens in the first existing default Gamelog folder, but the
+app does not automatically select a possibly unrelated character's log.
+
+## Outgoing combat mini-window (0.6.16; updated in 0.6.20)
+
+Enable the **Outgoing** checkbox in the main settings to open a second
+independent native window. It shows exactly two rows, with no labels or
+history panel:
+
+- The last seven logged outgoing turret hit qualities. The seven rarity
+  colors are Miss = gray, Grazes = white, Glances off = green, Hits = blue,
+  Penetrates = purple, Smashes = orange, Wrecking = gold. Empty slots are
+  hollow gray rings, distinct from a filled gray miss.
+  A 20-second gap without a recognized outgoing turret notification clears
+  the whole row. A weapon group notification counts as one result.
+- Up to five outgoing energy-neutralizer amounts in GJ.
+  Each result is shown separately, not summed. Empty slots display dashes.
+  After 30 seconds without an outgoing neutralization, all numbers clear.
+  Actual zero-GJ records display 0. Incoming energy effects, nosferatu and
+  ambiguous-direction records do not enter this row.
+
+Both rows display newest results on the right by default. Check
+**Newest on left** (or **New left** in compact settings) to reverse both rows.
+The setting applies immediately, retains the existing values and is saved
+with the selected character's other preferences.
+
+Use **Hit colors** (0.6.20) in the main settings to choose one of six palettes:
+**Rarity** (the original colors, also the default), **Red**, **Green**,
+**Blue**, **Amber** or **Grayscale**. Each alternative has seven distinct
+shades, from darkest for Miss to brightest for Wrecking. The preview
+always shows the quality scale from left to right, regardless of the live
+row's chronological direction. Changing the palette recolors existing
+indicators without clearing the results or changing their idle timeout.
+Unused slots remain hollow rings; neutralizer amounts keep their own color.
+The selected palette is saved immediately in the active profile; older
+configurations without this option retain Rarity.
+
+The existing parser feeds both windows from a single Gamelog. The turret
+filter uses SDE inventory groups (energy, projectile, hybrid and precursor
+weapons) and the existing localized/name fallback; missiles, drones and
+unidentified weapons are excluded. As before, a log that omits weapon,
+quality or direction may not provide enough information to classify every
+notification. New-log switches reset both rows. Idle timers are independent
+and run even when the mini-window is unchecked or hidden.
+
+The mini-window inherits the main background transparency, always-on-top
+setting, global shortcut, automatic overlay timeout and focus filter.
+Its own size and position are saved per character profile. The minimum
+client size is 96 × 24 logical points (subject to decorated native window
+limits); dots and number text scale to fit. In settings mode the title bar
+and resize handles are available on both windows. Movement or resize of
+either window restarts the shared seven-second timer. If Auto overlay is
+off, both windows remain interactive. The countdown is kept in the main
+window to avoid obscuring the compact indicators.
+
+When focus-only filtering hides the root overlay, the secondary viewport
+is removed and recreated at its saved geometry when focus returns, with
+no focus request. The main window keeps polling in the background. Closing
+only the mini-window unchecks Outgoing; closing the main window exits the
+application. Existing profiles default to the new window being disabled.
 
 ## Complete focus-only hiding (0.6.15)
 
@@ -488,7 +573,7 @@ requests, version tags, and manual dispatch from **Actions → Build and release
    Windows x64, macOS ARM64, and Linux x64.
 3. Package the GUI and CLI for each target, then upload the packages as Actions
    artifacts (14-day retention).
-4. On a pushed version tag such as `v0.6.15`, publish a GitHub Release only after
+4. On a pushed version tag such as `v0.6.20`, publish a GitHub Release only after
    all platform builds succeed. The tag must match the Cargo package version.
    Release assets include the three independent archives and SHA-256 checksums.
 
@@ -516,11 +601,13 @@ src/app.rs                  Live log monitoring and egui interface
 src/lib.rs                  Combat log parser and parser tests
 src/locale.rs               Localized phrase and terminology adapters
 src/encoding.rs             UTF-8 and UTF-16 decoding
-src/type_catalog.rs         Offline names and hull lookup
+src/type_catalog.rs         Offline names, hull and turret lookup
 src/overlay.rs              Seven-second edit inactivity clock
 src/hotkey.rs               Configurable global shortcut and per-combo local relay
 src/focus.rs                Native foreground-window title filtering
 src/native_visibility.rs    Temporary macOS window opacity and shadow override
+src/outgoing.rs             Recent outgoing turret quality and neutralizer records
+src/outgoing_window.rs      Secondary compact overlay and persistent geometry
 src/profiles.rs             Default and per-character settings
 src/log_discovery.rs        Background character-specific log discovery
 src/neutralizer.rs          Timestamp-based neutralizer count estimates

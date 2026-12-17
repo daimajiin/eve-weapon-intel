@@ -60,17 +60,35 @@ pub fn session_started_header(line: &str) -> Option<&str> {
     if listener { None } else { Some(value) }
 }
 
+/// Seven turret hit qualities, ordered from a miss to a wrecking hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitQuality {
+    Miss, Grazes, Glances, Hits, Penetrates, Smashes, Wrecking,
+}
+
+pub fn normalized_hit_quality(value: &str) -> Option<HitQuality> {
+    use HitQuality::*;
+    Some(match value.trim().trim_end_matches(&['.', '!', '。'][..]).to_lowercase().as_str() {
+        "miss" | "misses" | "missed" | "промах" | "промахивается" |
+        "verfehlt" | "rate" | "falla" | "ミス" | "外れ" | "빗나감" |
+        "偏离" | "未命中" => Miss,
+        "grazes" | "graze" | "barely scratches" | "задевает" |
+        "streift" | "effleure" | "roza" | "かすめる" | "擦过" => Grazes,
+        "glance" | "glances" | "glances off" | "скользящее попадание" => Glances,
+        "hits" | "hit" | "попадание" | "попадает" | "попал" |
+        "treffer" | "trifft" | "touche" | "impacta" | "impacto" | "golpea" |
+        "命中" | "적중" | "명중" | "击中" | "擊中" => Hits,
+        "penetrates" | "penetrate" | "пробивает" | "durchschlägt" |
+        "transperce" | "penetra" => Penetrates,
+        "smashes" | "smash" => Smashes,
+        "wrecks" | "wrecking" | "wrecking hit" | "критическое попадание" |
+        "volltreffer" | "détruit" | "直撃" | "暴击" => Wrecking,
+        _ => return None,
+    })
+}
+
 pub(crate) fn hit_quality(value: &str) -> bool {
-    matches!(value.trim().trim_end_matches(&['.', '!', '。'][..]).to_lowercase().as_str(),
-        "hits" | "smashes" | "penetrates" | "grazes" | "glances off" |
-        "wrecks" | "barely scratches" | "misses" | "hit" |
-        "попадание" | "попадает" | "попал" | "промах" | "промахивается" |
-        "пробивает" | "задевает" | "скользящее попадание" | "критическое попадание" |
-        "treffer" | "trifft" | "streift" | "durchschlägt" | "verfehlt" | "volltreffer" |
-        "touche" | "effleure" | "transperce" | "rate" | "détruit" |
-        "impacta" | "impacto" | "golpea" | "roza" | "penetra" | "falla" |
-        "命中" | "直撃" | "かすめる" | "ミス" | "外れ" | "적중" | "명중" | "빗나감" |
-        "击中" | "擊中" | "擦过" | "偏离" | "未命中" | "暴击")
+    normalized_hit_quality(value).is_some()
 }
 
 pub(crate) fn localized_numeric(message: &str) -> Option<(f64, Direction, &str)> {

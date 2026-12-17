@@ -11,7 +11,7 @@ use std::io::{self, BufRead};
 pub mod encoding;
 pub mod locale;
 mod type_catalog;
-pub use type_catalog::{canonical_type_name, is_ship_name};
+pub use type_catalog::{canonical_type_name, is_ship_name, is_turret_name};
 use std::sync::OnceLock;
 
 pub const PARSER_VERSION: &str = env!("CARGO_PKG_VERSION");

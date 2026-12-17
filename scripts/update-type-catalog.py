@@ -15,6 +15,9 @@ from urllib.parse import urljoin, urlparse
 ROOT = Path(__file__).resolve().parents[1]
 # EVE inventory categories: module, charge, drone, fighter.
 CATEGORIES = {6, 7, 8, 18, 87}
+# Standard gun and precursor turret inventory groups; exclude drones, charges
+# and missile launchers even when their logs contain "Hits".
+TURRET_GROUPS = {53, 55, 74, 1986}
 SDE_ROOT = "https://sde.evetech.net/tranquility/latest/"
 
 
@@ -68,10 +71,12 @@ def build(types_path, groups_path):
     if not groups:
         raise ValueError("SDE group schema was not recognized")
     ships = set()
+    turrets = set()
     candidates = {}
     collisions = set()
     for row in records(types_path):
-        category = groups.get(row.get("groupID"))
+        group_id = row.get("groupID")
+        category = groups.get(group_id)
         if category is None:
             continue
         names = row.get("name")
@@ -87,14 +92,17 @@ def build(types_path, groups_path):
             if category == 6:
                 ships.add(key)
                 continue
+            if category == 7 and group_id in TURRET_GROUPS:
+                turrets.add(key)
             if key in candidates and candidates[key] != canonical:
                 collisions.add(key)
             candidates[key] = canonical
     for key in collisions:
         candidates.pop(key, None)
+        turrets.discard(key)
     if not candidates:
         raise ValueError("SDE types contained no recognized localized names")
-    return {"aliases": candidates, "ships": sorted(ships)}
+    return {"aliases": candidates, "ships": sorted(ships), "turrets": sorted(turrets)}
 
 
 def main():
@@ -118,7 +126,7 @@ def main():
     temporary = args.output.with_suffix(".tmp")
     temporary.write_text(json.dumps(values, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
     temporary.replace(args.output)
-    print(f"Wrote {len(values['aliases'])} item aliases and {len(values['ships'])} ship names to {args.output}")
+    print(f"Wrote {len(values['aliases'])} item aliases, {len(values['ships'])} ship names and {len(values['turrets'])} turret names to {args.output}")
 
 
 if __name__ == "__main__":

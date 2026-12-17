@@ -5,6 +5,8 @@ mod damage;
 mod fonts;
 mod focus;
 mod native_visibility;
+mod outgoing;
+mod outgoing_window;
 mod hotkey;
 mod profiles;
 mod log_discovery;
@@ -24,6 +26,13 @@ fn window_icon() -> eframe::egui::IconData {
     }
 }
 
+fn window_title(character: Option<&str>) -> String {
+    character.map_or_else(
+        || "EVEWM".to_owned(),
+        |name| format!("EVEWM - {name}"),
+    )
+}
+
 fn main() -> eframe::Result<()> {
     let launch_ms = damage::utc_now_millis();
     let character = match profiles::parse_launch_args(std::env::args().skip(1)) {
@@ -39,12 +48,10 @@ fn main() -> eframe::Result<()> {
     };
     let store = profiles::SettingsStore::system(character);
     let settings = store.load();
-    let title = store.character().map_or_else(
-        || "EVE Weapon Intel".to_owned(),
-        |character| format!("EVE Weapon Intel — {character}"),
-    );
+    let title = window_title(store.character());
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title(title.clone())
         .with_inner_size(settings.window_size)
         .with_min_inner_size(ui_layout::MIN_WINDOW_SIZE)
         .with_transparent(true)
@@ -72,4 +79,16 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window_title;
+
+    #[test]
+    fn title_uses_launch_character_without_renaming_it() {
+        assert_eq!(window_title(None), "EVEWM");
+        assert_eq!(window_title(Some("Char Alpha")), "EVEWM - Char Alpha");
+        assert_eq!(window_title(Some("Пилот Beta")), "EVEWM - Пилот Beta");
+    }
 }

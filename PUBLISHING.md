@@ -44,11 +44,11 @@ git commit -m "Pin Cargo dependencies"
 git push
 ```
 
-The version of this source is 0.6.15. To publish it:
+The version of this source is 0.6.20. To publish it:
 
 ```sh
-git tag -a v0.6.15 -m "EVE Weapon Intel 0.6.15"
-git push origin v0.6.15
+git tag -a v0.6.20 -m "EVE Weapon Intel 0.6.20"
+git push origin v0.6.20
 ```
 
 The tag starts the same build and test workflow on all three platforms. When
@@ -72,7 +72,7 @@ Windows PowerShell:
 ```powershell
 rustup target add x86_64-pc-windows-msvc
 cargo build --locked --release --bins --target x86_64-pc-windows-msvc
-./scripts/package-windows.ps1 -Version 0.6.15
+./scripts/package-windows.ps1 -Version 0.6.20
 ```
 
 macOS Apple Silicon:
@@ -80,7 +80,7 @@ macOS Apple Silicon:
 ```sh
 rustup target add aarch64-apple-darwin
 cargo build --locked --release --bins --target aarch64-apple-darwin
-bash scripts/package-unix.sh aarch64-apple-darwin 0.6.15
+bash scripts/package-unix.sh aarch64-apple-darwin 0.6.20
 ```
 
 Linux x64:
@@ -88,7 +88,7 @@ Linux x64:
 ```sh
 rustup target add x86_64-unknown-linux-gnu
 cargo build --locked --release --bins --target x86_64-unknown-linux-gnu
-bash scripts/package-unix.sh x86_64-unknown-linux-gnu 0.6.15
+bash scripts/package-unix.sh x86_64-unknown-linux-gnu 0.6.20
 ```
 
 The archives will be in `dist/`. These scripts do not compile Rust, so the

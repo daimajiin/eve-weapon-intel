@@ -14,6 +14,66 @@ use std::time::{Duration, Instant, SystemTime};
 const HEADER_BYTES: u64 = 8192;
 pub const SEARCH_INTERVAL: Duration = Duration::from_secs(15);
 
+/// EVE's combat notifications live below the Documents directory, not in
+/// the launcher/settings directory. Keep both the OS-resolved Documents
+/// folder (including redirected Windows folders) and conventional fallback.
+fn document_candidates(documents: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut result = Vec::new();
+    if let Some(documents) = documents {
+        result.push(documents.join("EVE").join("logs").join("Gamelogs"));
+    }
+    if let Some(home) = home {
+        let conventional = home.join("Documents").join("EVE").join("logs").join("Gamelogs");
+        if !result.contains(&conventional) { result.push(conventional); }
+    }
+    result
+}
+
+/// Return only standard candidate directories. Do not recurse through the
+/// user's home directory or require the game to have created them yet.
+pub fn default_log_directories() -> Vec<PathBuf> {
+    let user_dirs = directories::UserDirs::new();
+    let base_dirs = directories::BaseDirs::new();
+    let documents = user_dirs.as_ref().and_then(|dirs| dirs.document_dir());
+    let home = user_dirs.as_ref().map(|dirs| dirs.home_dir())
+        .or_else(|| base_dirs.as_ref().map(|dirs| dirs.home_dir()));
+    let mut paths = document_candidates(documents, home);
+
+    #[cfg(target_os = "linux")]
+    if let Some(home) = home {
+        // Steam's EVE app ID is 8500. Support normal, XDG and Flatpak Steam
+        // installs, and both forms of the Windows Documents folder in Proton.
+        let mut steam = vec![
+            home.join(".local/share/Steam"),
+            home.join(".steam/steam"),
+            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+        ];
+        if let Some(base) = &base_dirs {
+            steam.push(base.data_dir().join("Steam"));
+        }
+        for root in steam {
+            let user = root.join("steamapps/compatdata/8500/pfx/drive_c/users/steamuser");
+            for folder in ["Documents", "My Documents"] {
+                paths.push(user.join(folder).join("EVE/logs/Gamelogs"));
+            }
+        }
+        let wine = std::env::var_os("WINEPREFIX").filter(|p| !p.is_empty())
+            .map(PathBuf::from).unwrap_or_else(|| home.join(".wine"));
+        if let Some(username) = home.file_name() {
+            let user = wine.join("drive_c/users").join(username);
+            for folder in ["Documents", "My Documents"] {
+                paths.push(user.join(folder).join("EVE/logs/Gamelogs"));
+            }
+        }
+    }
+
+    // Deduplicate syntactically here, and resolve aliases/symlinks in the
+    // worker only once an existing directory can actually be opened.
+    let mut seen = HashSet::new();
+    paths.retain(|p| seen.insert(p.clone()));
+    paths
+}
+
 pub struct LogHeader {
     pub encoding: LogEncoding,
     pub listener: Option<String>,
@@ -71,23 +131,56 @@ pub fn is_newer_than(path: &Path, current: &Path) -> bool {
 /// Read file metadata first and only inspect headers of candidates newer than
 /// the current file. Stop as soon as the newest matching listener is found.
 /// On ties use the filename/path for deterministic ordering.
-fn find_latest_cached(directory: &Path, character: &str, current: Option<&Path>, cache: &mut HeaderCache) -> io::Result<Option<PathBuf>> {
+fn find_latest_cached(
+    directories: &[PathBuf], allow_missing: bool, character: &str,
+    current: Option<&Path>, cache: &mut HeaderCache,
+) -> io::Result<Option<PathBuf>> {
     let mut candidates: Vec<((SystemTime, PathBuf), u64)> = Vec::new();
     let mut existing = HashSet::new();
+    let mut scanned_dirs = HashSet::new();
+    let mut scanned_any = false;
+    let mut first_error = None;
     let current_rank = current.and_then(modification_rank);
 
-    for entry in fs::read_dir(directory)? {
-        let Ok(entry) = entry else { continue; };
-        let path = entry.path();
-        if !is_log(&path) { continue; }
-        let Ok(metadata) = entry.metadata() else { continue; };
-        if !metadata.is_file() { continue; }
-        existing.insert(path.clone());
-        if current.is_some_and(|active| active == path.as_path()) { continue; }
-        let Ok(modified) = metadata.modified() else { continue; };
-        let rank = (modified, path);
-        if current_rank.as_ref().is_some_and(|current| &rank <= current) { continue; }
-        candidates.push((rank, metadata.len()));
+    for directory in directories {
+        // Default Steam, Proton and Wine paths can be symlinks to Documents.
+        // Resolve existing directories to avoid counting the same log twice
+        // or switching to the same file under another name.
+        let resolved = if allow_missing {
+            fs::canonicalize(directory).unwrap_or_else(|_| directory.clone())
+        } else {
+            directory.clone()
+        };
+        if !scanned_dirs.insert(resolved.clone()) { continue; }
+        let entries = match fs::read_dir(&resolved) {
+            Ok(entries) => { scanned_any = true; entries }
+            Err(error) if allow_missing => {
+                if !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { continue; };
+            let path = entry.path();
+            if !is_log(&path) { continue; }
+            let Ok(metadata) = entry.metadata() else { continue; };
+            if !metadata.is_file() || !existing.insert(path.clone()) { continue; }
+            if current.is_some_and(|active| active == path.as_path()) { continue; }
+            let Ok(modified) = metadata.modified() else { continue; };
+            let rank = (modified, path);
+            if current_rank.as_ref().is_some_and(|current| &rank <= current) { continue; }
+            candidates.push((rank, metadata.len()));
+        }
+    }
+    // A missing default folder is normal before the first launch of EVE.
+    // Surface access failures only if none of the candidates was readable.
+    if !scanned_any {
+        if let Some(error) = first_error { return Err(error); }
     }
     cache.retain(|path, _| existing.contains(path));
     candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
@@ -111,7 +204,7 @@ fn find_latest_cached(directory: &Path, character: &str, current: Option<&Path>,
 
 #[cfg(test)]
 fn find_latest(directory: &Path, character: &str, current: Option<&Path>) -> io::Result<Option<PathBuf>> {
-    find_latest_cached(directory, character, current, &mut HeaderCache::new())
+    find_latest_cached(&[directory.to_path_buf()], false, character, current, &mut HeaderCache::new())
 }
 
 type ScanResult = io::Result<Option<PathBuf>>;
@@ -133,7 +226,8 @@ impl LogDiscovery {
         self.cache.clear();
     }
 
-    pub fn poll(&mut self, now: Instant, directory: &Path, character: &str, current: Option<&Path>) -> Option<ScanResult> {
+    pub fn poll(&mut self, now: Instant, directories: &[PathBuf], allow_missing: bool,
+        character: &str, current: Option<&Path>) -> Option<ScanResult> {
         if let Some(receiver) = &self.pending {
             match receiver.try_recv() {
                 Ok((result, cache)) => {
@@ -153,12 +247,12 @@ impl LogDiscovery {
         }
         self.last_search = Some(now);
         let (sender, receiver) = mpsc::channel();
-        let directory = directory.to_path_buf();
+        let directories = directories.to_vec();
         let character = character.to_owned();
         let current = current.map(Path::to_path_buf);
         let mut cache = std::mem::take(&mut self.cache);
         match std::thread::Builder::new().name("eve-log-discovery".into()).spawn(move || {
-            let result = find_latest_cached(&directory, &character, current.as_deref(), &mut cache);
+            let result = find_latest_cached(&directories, allow_missing, &character, current.as_deref(), &mut cache);
             let _ = sender.send((result, cache));
         }) {
             Ok(_) => { self.pending = Some(receiver); None }
@@ -204,11 +298,49 @@ mod tests {
         assert!(is_newer_than(&later, &newest));
         assert_eq!(find_latest(&dir, "Alpha Pilot", Some(&newest)).unwrap(), Some(later.clone()));
         let mut cache = HeaderCache::new();
-        assert_eq!(find_latest_cached(&dir, "Gamma", None, &mut cache).unwrap(), None);
+        assert_eq!(find_latest_cached(&[dir.clone()], false, "Gamma", None, &mut cache).unwrap(), None);
         assert_eq!(cache.len(), 4);
         let changed = make_log(&dir, "zzz_new.txt", "Gamma", 500, false);
-        assert_eq!(find_latest_cached(&dir, "Gamma", None, &mut cache).unwrap(), Some(changed));
+        assert_eq!(find_latest_cached(&[dir.clone()], false, "Gamma", None, &mut cache).unwrap(), Some(changed));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn redirected_documents_and_home_fallback_are_both_candidates() {
+        let home = PathBuf::from("profile");
+        let documents = PathBuf::from("redirected-documents");
+        let paths = document_candidates(Some(&documents), Some(&home));
+        assert_eq!(paths, vec![
+            documents.join("EVE").join("logs").join("Gamelogs"),
+            home.join("Documents").join("EVE").join("logs").join("Gamelogs"),
+        ]);
+        assert_eq!(document_candidates(Some(&home.join("Documents")), Some(&home)).len(), 1);
+    }
+
+    #[test]
+    fn defaults_globally_select_newest_matching_character_and_skip_missing_folders() {
+        let root = std::env::temp_dir().join(format!("eve-default-dirs-{}-{}",
+            std::process::id(), SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let first = root.join("documents");
+        let second = root.join("proton");
+        let missing = root.join("not-created");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let old = make_log(&first, "old.txt", "Alpha Pilot", 100, false);
+        let fresh = make_log(&second, "fresh.txt", "Alpha Pilot", 200, false);
+        make_log(&first, "other.txt", "Beta Pilot", 300, false);
+        let mut cache = HeaderCache::new();
+        let dirs = [missing.clone(), first.clone(), second.clone()];
+        let fresh = fs::canonicalize(fresh).unwrap();
+        let old = fs::canonicalize(old).unwrap();
+        assert_eq!(find_latest_cached(&dirs, true, "Alpha Pilot", None, &mut cache).unwrap(), Some(fresh.clone()));
+        assert_eq!(find_latest_cached(&dirs, true, "Alpha Pilot", Some(&fresh), &mut cache).unwrap(), None);
+        // Configured paths override the default candidates.
+        assert_eq!(find_latest_cached(&[first], false, "Alpha Pilot", None, &mut cache).unwrap()
+            .map(|p| fs::canonicalize(p).unwrap()), Some(old));
+        assert!(find_latest_cached(&[missing.clone()], true, "Alpha Pilot", None, &mut cache).unwrap().is_none());
+        assert!(find_latest_cached(&[missing], false, "Alpha Pilot", None, &mut cache).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -216,7 +348,7 @@ mod tests {
         let mut scanner = LogDiscovery::default();
         let start = Instant::now();
         scanner.last_search = Some(start);
-        assert!(scanner.poll(start + Duration::from_secs(14), Path::new("."), "Alpha", None).is_none());
+        assert!(scanner.poll(start + Duration::from_secs(14), &[PathBuf::from(".")], false, "Alpha", None).is_none());
         assert!(scanner.pending.is_none());
         scanner.reset();
         assert!(scanner.last_search.is_none());
