@@ -226,10 +226,54 @@ off, both windows remain interactive. The countdown is kept in the main
 window to avoid obscuring the compact indicators.
 
 When focus-only filtering hides the root overlay, the secondary viewport
-is removed and recreated at its saved geometry when focus returns, with
-no focus request. The main window keeps polling in the background. Closing
-only the mini-window unchecks Outgoing; closing the main window exits the
-application. Existing profiles default to the new window being disabled.
+on macOS and Linux is removed and recreated at its saved geometry when
+focus returns, with no focus request. On Windows both viewports stay mapped
+and are cloaked with DWM. The main window keeps polling in the background.
+Closing only the mini-window unchecks Outgoing; closing the main window
+exits the application. Existing profiles default to the new window being
+disabled.
+
+## Windows viewport fixes (0.6.21)
+
+- Enable native per-pixel DWM composition for the Outgoing OpenGL viewport
+  (work around the lost transparency reported in egui issues #3632 and
+  #8423). The app uses the same background alpha for both windows; the dots
+  and text are not faded as a whole.
+- Focus only uses DWM cloaking rather than destroying/recreating the
+  secondary native window. DWM transitions are disabled for both HWNDs.
+  If cloaking is unavailable, the hidden viewport is painted empty and
+  transparent while logging a diagnostic. The global shortcut still
+  reopens settings.
+- Both Windows HWNDs use WS_EX_TOOLWINDOW without WS_EX_APPWINDOW, so
+  neither is intended to appear in Alt+Tab or on the taskbar.
+- Preserve the client origin in physical desktop pixels at the moment
+  a title bar is added or removed. Repair the new outer rectangle using
+  the actual new frame insets, including mixed-DPI displays.
+  Independent positions are saved in the optional
+  `windows_client_position` settings fields. Existing profiles migrate
+  from their old logical outer position without deleting other settings.
+- With no saved usable position, center the actual outer window in the
+  active monitor's work area (foreground window, then cursor fallback),
+  including negative monitor coordinates. A disconnected monitor's
+  obsolete position is recovered the same way. The child uses the active
+  monitor when first enabled.
+
+The Win32 code is target-gated: egui/eframe, macOS native alpha behavior and
+Linux behavior remain unchanged. No global Windows animation setting is
+modified. To smoke-test a Windows build, use two displays with different
+DPI scales (if available), and verify:
+
+1. Main and outgoing background alpha at 0%, 50%, 100%, and after disabling
+   the transparency checkbox; dots/text remain visible.
+2. With focus-only and auto overlay enabled, switch between the matching
+   EVE client and another app repeatedly; no closing/opening animation,
+   no focus theft, and hotkey still opens settings.
+3. Move and resize both windows, repeatedly enter/exit overlay, then restart;
+   indicator content stays in the same position.
+4. Neither window appears in Alt+Tab or the taskbar; hotkey and double-click
+   fallback (when global registration is unavailable) still work.
+5. Start with a new profile on a secondary display, then with an old saved
+   position on a disconnected monitor; the root window appears on screen.
 
 ## Complete focus-only hiding (0.6.15)
 
@@ -573,7 +617,7 @@ requests, version tags, and manual dispatch from **Actions → Build and release
    Windows x64, macOS ARM64, and Linux x64.
 3. Package the GUI and CLI for each target, then upload the packages as Actions
    artifacts (14-day retention).
-4. On a pushed version tag such as `v0.6.20`, publish a GitHub Release only after
+4. On a pushed version tag such as `v0.6.21`, publish a GitHub Release only after
    all platform builds succeed. The tag must match the Cargo package version.
    Release assets include the three independent archives and SHA-256 checksums.
 

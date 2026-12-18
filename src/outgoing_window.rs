@@ -111,12 +111,14 @@ impl HitPalette {
 #[serde(default)]
 pub struct OutgoingWindowSettings {
     pub position: Option<[f32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_client_position: Option<[i32; 2]>,
     pub size: [f32; 2],
 }
 
 impl Default for OutgoingWindowSettings {
     fn default() -> Self {
-        Self { position: None, size: DEFAULT_OUTGOING_SIZE }
+        Self { position: None, windows_client_position: None, size: DEFAULT_OUTGOING_SIZE }
     }
 }
 
@@ -136,6 +138,7 @@ pub struct WindowAppearance {
     pub always_on_top: bool,
     pub passthrough: bool,
     pub alpha: u8,
+    pub hidden: bool,
     pub hotkey: HotkeyConfig,
     pub newest_left: bool,
     pub hit_palette: HitPalette,
@@ -156,22 +159,29 @@ pub struct OutgoingWindow {
     initial: Option<OutgoingWindowSettings>,
     editing: Option<bool>,
     settle_until: Option<Instant>,
+    #[cfg(target_os = "windows")]
+    windows_window: crate::windows_window::WindowsWindow,
 }
 
 impl OutgoingWindow {
     pub fn new(settings: OutgoingWindowSettings) -> Self {
-        Self { settings: settings.normalized(), initial: None, editing: None, settle_until: None }
+        Self {
+            settings: settings.normalized(), initial: None, editing: None, settle_until: None,
+            #[cfg(target_os = "windows")]
+            windows_window: crate::windows_window::WindowsWindow::default(),
+        }
     }
 
     pub fn settings(&self) -> OutgoingWindowSettings { self.settings }
 
-    /// The secondary viewport may actually disappear on focus loss: the
-    /// root viewport remains alive and continues global polling. On the next
-    /// matching focus it is recreated without requesting keyboard focus.
+    /// The native viewport is removed when disabled, and on focus loss on
+    /// non-Windows platforms. Windows instead keeps the HWND cloaked.
     pub fn suspend(&mut self) {
         self.initial = None;
         self.editing = None;
         self.settle_until = None;
+        #[cfg(target_os = "windows")]
+        self.windows_window.reset();
     }
 
     pub fn show(
@@ -185,6 +195,11 @@ impl OutgoingWindow {
         let creating = self.initial.is_none();
         let initial = *self.initial.get_or_insert(self.settings);
         let mode_changed = self.editing.is_some_and(|editing| editing != appearance.editing);
+        #[cfg(target_os = "windows")]
+        if mode_changed {
+            // Capture before the immediate viewport builder applies changes.
+            self.windows_window.begin_transition(None);
+        }
         self.editing = Some(appearance.editing);
         if creating || mode_changed {
             self.settle_until = Some(now + Duration::from_millis(350));
@@ -205,8 +220,10 @@ impl OutgoingWindow {
             .with_resizable(appearance.editing)
             .with_window_level(level)
             .with_mouse_passthrough(appearance.passthrough);
-        if let Some([x, y]) = initial.position {
-            builder = builder.with_position(egui::pos2(x, y));
+        if !cfg!(target_os = "windows") || initial.windows_client_position.is_none() {
+            if let Some([x, y]) = initial.position {
+                builder = builder.with_position(egui::pos2(x, y));
+            }
         }
 
         let mut result = WindowResult::default();
@@ -215,6 +232,7 @@ impl OutgoingWindow {
             builder,
             |child_ctx, class| {
                 if class == egui::ViewportClass::Embedded {
+                    if appearance.hidden { return; }
                     // Native eframe supports independent viewports; this
                     // fallback is only for a backend that embeds them.
                     let mut open = true;
@@ -227,6 +245,16 @@ impl OutgoingWindow {
                 result.close_requested = child_ctx.input(|input| input.viewport().close_requested());
                 if result.close_requested { return; }
 
+                #[cfg(target_os = "windows")]
+                if let Some(hwnd) = crate::windows_window::child_handle(title) {
+                    if self.windows_window.refresh(hwnd, self.settings.windows_client_position,
+                        self.settings.position.is_none(), None, true) {
+                        self.settle_until = Some(Instant::now() + Duration::from_millis(350));
+                    }
+                    self.windows_window.set_hidden(appearance.hidden);
+                }
+
+                #[cfg(not(target_os = "windows"))]
                 if mode_changed {
                     // Some native platforms change client geometry when the
                     // title bar is added or removed. Keep the chosen size
@@ -248,7 +276,16 @@ impl OutgoingWindow {
 
                 if !self.settle_until.is_some_and(|until| now < until) {
                     self.settle_until = None;
-                    if appearance.editing || self.settings.position.is_none() {
+                    #[cfg(target_os = "windows")]
+                    let needs_native_position = !self.windows_window.is_minimized()
+                        && self.windows_window.origin().is_some_and(|p| Some(p) != self.settings.windows_client_position);
+                    #[cfg(not(target_os = "windows"))]
+                    let needs_native_position = false;
+                    #[cfg(target_os = "windows")]
+                    let minimized = self.windows_window.is_minimized();
+                    #[cfg(not(target_os = "windows"))]
+                    let minimized = false;
+                    if !minimized && (appearance.editing || self.settings.position.is_none() || needs_native_position) {
                         let (outer, inner) = child_ctx.input(|input| (
                             input.viewport().outer_rect, input.viewport().inner_rect
                         ));
@@ -258,7 +295,10 @@ impl OutgoingWindow {
                             .filter(|p| p.iter().all(|v| v.is_finite()))
                             .or(self.settings.position);
                         if size.iter().all(|v| v.is_finite() && *v > 0.0) {
-                            let new = OutgoingWindowSettings { size, position }.normalized();
+                            let windows_client_position = self.settings.windows_client_position;
+                            #[cfg(target_os = "windows")]
+                            let windows_client_position = self.windows_window.origin().or(windows_client_position);
+                            let new = OutgoingWindowSettings { size, position, windows_client_position }.normalized();
                             if geometry_changed(self.settings, new) {
                                 self.settings = new;
                                 result.geometry_changed = true;
@@ -271,7 +311,11 @@ impl OutgoingWindow {
                     .frame(egui::Frame::default()
                         .fill(Color32::from_rgba_unmultiplied(3, 3, 5, appearance.alpha))
                         .inner_margin(egui::Margin::same(0)))
-                    .show(child_ctx, |ui| draw_indicators(ui, monitor, appearance.editing, appearance.newest_left, appearance.hit_palette));
+                    .show(child_ctx, |ui| {
+                        if !appearance.hidden {
+                            draw_indicators(ui, monitor, appearance.editing, appearance.newest_left, appearance.hit_palette);
+                        }
+                    });
             },
         );
         result
@@ -284,7 +328,12 @@ fn geometry_changed(a: OutgoingWindowSettings, b: OutgoingWindowSettings) -> boo
         (None, Some(_)) => true,
         _ => false,
     };
-    moves || (a.size[0] - b.size[0]).abs() >= 1.0 || (a.size[1] - b.size[1]).abs() >= 1.0
+    let native_moves = match (a.windows_client_position, b.windows_client_position) {
+        (Some(a), Some(b)) => a != b,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    moves || native_moves || (a.size[0] - b.size[0]).abs() >= 1.0 || (a.size[1] - b.size[1]).abs() >= 1.0
 }
 
 fn quality_label(quality: HitQuality) -> &'static str {
@@ -362,7 +411,7 @@ mod tests {
     #[test]
     fn small_window_geometry_round_trip_and_restore() {
         let settings = OutgoingWindowSettings {
-            position: Some([320.0, 20.0]), size: [80.0, 15.0],
+            position: Some([320.0, 20.0]), windows_client_position: None, size: [80.0, 15.0],
         }.normalized();
         assert_eq!(settings.size, MIN_OUTGOING_SIZE);
         let mut window = OutgoingWindow::new(settings);

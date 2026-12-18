@@ -13,6 +13,8 @@ mod log_discovery;
 mod neutralizer;
 mod overlay;
 mod ui_layout;
+#[cfg(target_os = "windows")]
+mod windows_window;
 
 const ICON_EDGE: u32 = 128;
 const ICON_PIXELS: &[u8; (ICON_EDGE * ICON_EDGE * 4) as usize] =
@@ -34,6 +36,8 @@ fn window_title(character: Option<&str>) -> String {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(target_os = "windows")]
+    let startup_area = windows_window::active_work_area();
     let launch_ms = damage::utc_now_millis();
     let character = match profiles::parse_launch_args(std::env::args().skip(1)) {
         Ok(profiles::LaunchArgs::Run(character)) => character,
@@ -58,8 +62,13 @@ fn main() -> eframe::Result<()> {
         .with_app_id("eve-weapon-intel")
         .with_icon(window_icon());
 
-    if let Some(position) = settings.window_position {
-        viewport = viewport.with_position(eframe::egui::pos2(position[0], position[1]));
+    // Existing logical outer positions are still honored for legacy
+    // configurations. Windows physical client positions are installed by
+    // the native placement layer after HWND creation, not by winit.
+    if !cfg!(target_os = "windows") || settings.windows_client_position.is_none() {
+        if let Some(position) = settings.window_position {
+            viewport = viewport.with_position(eframe::egui::pos2(position[0], position[1]));
+        }
     }
 
     let options = eframe::NativeOptions {
@@ -75,6 +84,8 @@ fn main() -> eframe::Result<()> {
             fonts::install(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(eframe::egui::Visuals::dark());
             let mut app = app::EveLogApp::new_with_store(settings, store, launch_ms);
+            #[cfg(target_os = "windows")]
+            app.set_windows_startup_area(startup_area);
             app.enable_global_shortcut();
             Ok(Box::new(app))
         }),

@@ -54,6 +54,10 @@ pub struct AppSettings {
     #[serde(alias = "damage_window_seconds")]
     pub damage_reset_seconds: u64,
     pub window_position: Option<[f32; 2]>,
+    // Physical client origin on Windows. Older profiles still use the
+    // existing logical outer position until first successful placement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows_client_position: Option<[i32; 2]>,
     pub window_size: [f32; 2],
 }
 
@@ -75,6 +79,7 @@ impl Default for AppSettings {
             stale_window_minutes: 5.0,
             damage_reset_seconds: DEFAULT_DAMAGE_RESET_SECS,
             window_position: None,
+            windows_client_position: None,
             window_size: DEFAULT_WINDOW_SIZE,
         }
     }
@@ -392,6 +397,10 @@ pub struct EveLogApp {
     focus_only: bool,
     focus_tracker: FocusTracker,
     native_visibility: NativeVisibility,
+    #[cfg(target_os = "windows")]
+    windows_window: crate::windows_window::WindowsWindow,
+    #[cfg(target_os = "windows")]
+    windows_startup_area: Option<crate::windows_window::PixelRect>,
     show_outgoing: bool,
     outgoing_newest_left: bool,
     outgoing_hit_palette: HitPalette,
@@ -419,6 +428,7 @@ pub struct EveLogApp {
     global_shortcut: Option<SharedShortcut>,
     geometry_settle_until: Option<Instant>,
     window_position: Option<[f32; 2]>,
+    windows_client_position: Option<[i32; 2]>,
     window_size: [f32; 2],
     last_observed_geometry: Option<WindowGeometry>,
     pending_geometry: Option<WindowGeometry>,
@@ -457,6 +467,10 @@ impl EveLogApp {
             focus_only: settings.focus_only,
             focus_tracker: FocusTracker::default(),
             native_visibility: NativeVisibility::default(),
+            #[cfg(target_os = "windows")]
+            windows_window: crate::windows_window::WindowsWindow::default(),
+            #[cfg(target_os = "windows")]
+            windows_startup_area: None,
             show_outgoing: settings.show_outgoing,
             outgoing_newest_left: settings.outgoing_newest_left,
             outgoing_hit_palette: settings.outgoing_hit_palette,
@@ -484,6 +498,7 @@ impl EveLogApp {
             global_shortcut: None,
             geometry_settle_until: None,
             window_position: settings.window_position,
+            windows_client_position: settings.windows_client_position,
             window_size: settings.window_size,
             last_observed_geometry: None,
             pending_geometry: None,
@@ -492,6 +507,19 @@ impl EveLogApp {
             base_style: None,
             applied_ui_scale: None,
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn set_windows_startup_area(&mut self, area: Option<crate::windows_window::PixelRect>) {
+        self.windows_startup_area = area;
+    }
+
+    /// Avoid the unnecessary SW_RESTORE animation when the Windows overlay
+    /// was merely cloaked, or already visible.
+    fn restore_if_minimized(&self, ctx: &egui::Context) {
+        #[cfg(target_os = "windows")]
+        if !self.windows_window.is_minimized() { return; }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     }
 
     /// Called only by the native app creator, on the window event-loop thread.
@@ -524,6 +552,14 @@ impl EveLogApp {
             position: self.window_position,
             size: self.window_size,
         });
+        #[cfg(target_os = "windows")]
+        {
+            let scale = ctx.pixels_per_point();
+            self.windows_window.begin_transition(Some([
+                (geometry.size[0] * scale).round() as i32,
+                (geometry.size[1] * scale).round() as i32,
+            ]));
+        }
         // Decorations may alter native frame metrics. Reapply the same client
         // size and outer position rather than allowing repeated switches to
         // progressively resize or move the window. Wayland may ignore position.
@@ -536,13 +572,16 @@ impl EveLogApp {
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(editing));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(geometry.size[0], geometry.size[1])));
+        // Windows preserves the physical client origin after native style
+        // changes, avoiding title/invisible-border offsets and DPI drift.
+        #[cfg(not(target_os = "windows"))]
         if let Some([x, y]) = geometry.position {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
         }
         if !editing {
             ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(false));
         } else {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            self.restore_if_minimized(ctx);
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         self.apply_window_level(ctx);
@@ -648,7 +687,7 @@ impl EveLogApp {
             if switched {
                 self.apply_window_mode(ctx);
             } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                self.restore_if_minimized(ctx);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 ctx.request_repaint();
             }
@@ -672,6 +711,7 @@ impl EveLogApp {
             stale_window_minutes: self.stale_window_minutes,
             damage_reset_seconds: self.damage_reset_seconds,
             window_position: self.window_position,
+            windows_client_position: self.windows_client_position,
             window_size: self.window_size,
         }
     }
@@ -712,7 +752,9 @@ impl EveLogApp {
     }
 
     fn show_outgoing_window(&mut self, ctx: &egui::Context, hidden: bool) {
-        if !self.show_outgoing || hidden {
+        // On Windows retain the child while focus-filtered, otherwise
+        // closing/recreating it causes DWM minimize/open animations.
+        if !self.show_outgoing || (hidden && !cfg!(target_os = "windows")) {
             // Omitting the child viewport removes its native window entirely;
             // the root remains mapped and can recreate it on focus return.
             self.outgoing_window.suspend();
@@ -723,7 +765,8 @@ impl EveLogApp {
             editing,
             always_on_top: self.always_on_top,
             passthrough: self.overlay_mode.mouse_passthrough(self.global_shortcut_available()),
-            alpha: self.effective_panel_alpha(false),
+            alpha: self.effective_panel_alpha(hidden),
+            hidden,
             newest_left: self.outgoing_newest_left,
             hit_palette: self.outgoing_hit_palette,
             hotkey: self.hotkey,
@@ -928,6 +971,8 @@ impl EveLogApp {
     }
 
     fn track_window_geometry(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "windows")]
+        if self.windows_window.is_minimized() { return; }
         let now = Instant::now();
         // Ignore transient native rectangles during a decoration change. Once
         // settled, any real user movement or resize is still detected.
@@ -948,10 +993,25 @@ impl EveLogApp {
         let position = outer_rect
             .map(|rect| [rect.min.x, rect.min.y])
             .filter(|value| value.iter().all(|coordinate| coordinate.is_finite()));
+        #[cfg(target_os = "windows")]
+        let position = self.windows_window.origin().map(|[x, y]| [x as f32, y as f32])
+            .or(position);
         if self.overlay_mode.is_editing() {
             size[1] = self.settings_height.logical_height(size[1]);
         }
         let geometry = WindowGeometry { position, size };
+        #[cfg(target_os = "windows")]
+        if self.last_observed_geometry.is_none() {
+            if let Some(origin) = self.windows_window.origin() {
+                // Commit first centered/migrated/recovered placement once.
+                // No periodic settings writes and no change to the user's
+                // compact height just because the settings panel expanded.
+                if self.windows_client_position != Some(origin) {
+                    self.windows_client_position = Some(origin);
+                    self.save_settings_now();
+                }
+            }
+        }
         self.observe_window_geometry(geometry, now);
 
         if self
@@ -992,6 +1052,10 @@ impl EveLogApp {
     fn remember_geometry(&mut self, geometry: WindowGeometry) {
         if let Some(position) = geometry.position {
             self.window_position = Some(position);
+            #[cfg(target_os = "windows")]
+            if self.windows_window.origin().is_some() {
+                self.windows_client_position = Some([position[0].round() as i32, position[1].round() as i32]);
+            }
         }
         self.window_size = normalize_window_size(geometry.size);
     }
@@ -1294,6 +1358,13 @@ impl eframe::App for EveLogApp {
         // Clear idle rows even when no new log bytes arrived, regardless of
         // whether either native overlay is currently visible.
         self.outgoing.expire(utc_now_millis());
+        #[cfg(target_os = "windows")]
+        if let Some(hwnd) = crate::windows_window::root_handle(frame) {
+            if self.windows_window.refresh(hwnd, self.windows_client_position,
+                self.window_position.is_none(), self.windows_startup_area, false) {
+                self.geometry_settle_until = Some(Instant::now() + Duration::from_millis(350));
+            }
+        }
         self.track_window_geometry(ctx);
         self.handle_edit_shortcut(ctx);
         self.poll_focus();
@@ -1301,6 +1372,8 @@ impl eframe::App for EveLogApp {
         let hidden = focus::should_hide(self.focus_only, self.overlay_mode.is_editing(),
             self.global_shortcut_available(), self.focus_tracker.status());
         self.native_visibility.apply(frame, hidden);
+        #[cfg(target_os = "windows")]
+        self.windows_window.set_hidden(hidden);
         let density = self.update_ui_density(ctx);
 
         if self.apply_startup_window_settings {
@@ -2483,6 +2556,8 @@ mod tests {
         assert!(!old.show_outgoing);
         assert!(!old.outgoing_newest_left);
         assert_eq!(old.outgoing_hit_palette, HitPalette::Rarity);
+        assert!(old.windows_client_position.is_none());
+        assert!(old.outgoing_window.windows_client_position.is_none());
         let empty_path: AppSettings = serde_json::from_str(r#"{"log_directory":""}"#).unwrap();
         assert!(empty_path.normalized().log_directory.is_none());
         let app = EveLogApp::new(AppSettings {
@@ -2491,9 +2566,11 @@ mod tests {
             outgoing_hit_palette: HitPalette::Amber,
             outgoing_window: OutgoingWindowSettings {
                 position: Some([10.0, 20.0]),
+                windows_client_position: Some([-1200, 240]),
                 size: [110.0, 26.0],
             },
             window_size: [240.0, 180.0],
+            windows_client_position: Some([-1000, 200]),
             ..AppSettings::default()
         });
         let saved: AppSettings = serde_json::from_str(
@@ -2503,6 +2580,8 @@ mod tests {
         assert!(saved.outgoing_newest_left);
         assert_eq!(saved.outgoing_hit_palette, HitPalette::Amber);
         assert_eq!(saved.outgoing_window.position, Some([10.0, 20.0]));
+        assert_eq!(saved.outgoing_window.windows_client_position, Some([-1200, 240]));
+        assert_eq!(saved.windows_client_position, Some([-1000, 200]));
         assert_eq!(saved.outgoing_window.size, [110.0, 26.0]);
         assert_eq!(saved.window_size, [240.0, 180.0]);
     }
