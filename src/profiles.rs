@@ -175,6 +175,7 @@ mod tests {
         let default_store = store(None);
         let mut defaults = default_store.load();
         defaults.sort_by_damage = true;
+        defaults.hide_npc = true;
         defaults.transparency_percent = 55;
         defaults.hotkey = crate::hotkey::HotkeyConfig::parse("Ctrl+Alt+F5").unwrap();
         defaults.focus_only = true;
@@ -191,6 +192,7 @@ mod tests {
         assert!(a.path().unwrap().is_file());
         assert_eq!(alpha.log_directory, defaults.log_directory);
         assert!(alpha.sort_by_damage);
+        assert!(alpha.hide_npc);
         assert_eq!(alpha.hotkey, defaults.hotkey);
         assert!(alpha.focus_only);
         assert!(!alpha.auto_overlay);
@@ -201,6 +203,7 @@ mod tests {
         alpha.transparency_percent = 90;
         alpha.window_position = Some([101.0, 202.0]);
         alpha.sort_by_damage = false;
+        alpha.hide_npc = false;
         alpha.hotkey = crate::hotkey::HotkeyConfig::parse("Ctrl+F10").unwrap();
         alpha.focus_only = false;
         alpha.auto_overlay = true;
@@ -211,6 +214,7 @@ mod tests {
         a.save(&alpha).unwrap();
         assert_eq!(b.load().transparency_percent, 55);
         assert!(b.load().sort_by_damage);
+        assert!(b.load().hide_npc);
         assert_eq!(b.load().hotkey, defaults.hotkey);
         assert!(b.load().focus_only);
         assert!(!b.load().auto_overlay);
@@ -233,6 +237,7 @@ mod tests {
         assert_eq!(default_store.load().transparency_percent, 55);
         assert_eq!(a.load().window_position, Some([101.0, 202.0]));
         assert!(!a.load().sort_by_damage);
+        assert!(!a.load().hide_npc);
         assert_eq!(a.path(), store(Some("ALPHA PILOT")).path());
         std::fs::remove_dir_all(root).unwrap();
     }

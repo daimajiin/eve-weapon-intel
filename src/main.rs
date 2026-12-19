@@ -5,6 +5,8 @@ mod damage;
 mod fonts;
 mod focus;
 mod native_visibility;
+#[cfg(any(target_os = "macos", test))]
+mod macos_geometry;
 mod outgoing;
 mod outgoing_window;
 mod hotkey;
@@ -66,7 +68,10 @@ fn main() -> eframe::Result<()> {
     // configurations. Windows physical client positions are installed by
     // the native placement layer after HWND creation, not by winit.
     if !cfg!(target_os = "windows") || settings.windows_client_position.is_none() {
-        if let Some(position) = settings.window_position {
+        let position = settings.window_position;
+        #[cfg(target_os = "macos")]
+        let position = position.or(settings.macos_client_position);
+        if let Some(position) = position {
             viewport = viewport.with_position(eframe::egui::pos2(position[0], position[1]));
         }
     }

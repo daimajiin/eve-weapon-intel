@@ -10,6 +10,7 @@ struct Catalog {
     aliases: HashMap<String, String>,
     ships: HashSet<String>,
     turrets: HashSet<String>,
+    npc_names: HashSet<String>,
 }
 
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
@@ -36,6 +37,16 @@ pub fn is_ship_name(name: &str) -> bool {
         "sabre" | "heretic" | "flycatcher" | "eris" | "venture")
 }
 
+/// Match bare NPC type names against the localized Entity category. Do not
+/// infer NPC status from missing ship metadata or from a faction prefix.
+pub fn is_npc_name(name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    !is_ship_name(&name) && (catalog().npc_names.contains(&name) || matches!(name.as_str(),
+        "angel tribunus" | "angel seizer" | "angel trasher" | "angel primus" |
+        "angel defacer" | "angel defiler" | "angel haunter" | "angel shatterer" |
+        "gistii thug" | "arch gistii thug" | "gistior trasher"))
+}
+
 /// The generated SDE catalog identifies even named/meta turrets without
 /// descriptive English names. Source-only builds keep a conservative fallback.
 pub fn is_turret_name(name: &str) -> bool {
@@ -60,6 +71,16 @@ pub fn is_turret_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn npc_names_are_exact_and_case_insensitive() {
+        for name in ["Angel Tribunus", " ANGEL SEIZER ", "Angel Trasher", "Angel Primus", "Arch Gistii Thug"] {
+            assert!(is_npc_name(name), "{name}");
+        }
+        for name in ["Angel Player Example", "Typhoon", "Unknown Capsuleer Example", ""] {
+            assert!(!is_npc_name(name), "{name}");
+        }
+    }
+
     #[test]
     fn recognized_turret_families_exclude_drones_and_missiles() {
         for name in ["Mega Pulse Laser II", "800mm Repeating Cannon II",

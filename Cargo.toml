@@ -1,6 +1,6 @@
 [package]
 name = "eve-log-parser"
-version = "0.6.21"
+version = "0.6.23"
 edition = "2021"
 description = "Compact cross-platform EVE Online weapon intel from Gamelogs"
 license = "MIT"

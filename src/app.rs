@@ -11,7 +11,7 @@ use crate::log_discovery::{default_log_directories, is_newer_than, read_header, 
 use crate::damage::{DamageSession, DamageSource, utc_now_millis,
     DEFAULT_DAMAGE_RESET_SECS, MIN_DAMAGE_RESET_SECS, MAX_DAMAGE_RESET_SECS};
 use crate::neutralizer::{NeutralizerCounter, observation_window_ms, timestamp_millis};
-use eve_log_parser::{parse_reader, canonical_type_name, is_ship_name, locale, encoding::LogEncoding, Direction, EnergyAction, ParseReport, ParsedEvent, Perspective, WarpAction};
+use eve_log_parser::{parse_reader, canonical_type_name, is_ship_name, is_npc_name, locale, encoding::LogEncoding, Direction, EnergyAction, ParseReport, ParsedEvent, Perspective, WarpAction};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
@@ -39,6 +39,7 @@ fn background_alpha(enabled: bool, transparency_percent: u8) -> u8 {
 #[serde(default)]
 pub struct AppSettings {
     pub sort_by_damage: bool,
+    pub hide_npc: bool,
     pub hotkey: HotkeyConfig,
     pub focus_only: bool,
     pub auto_overlay: bool,
@@ -58,6 +59,9 @@ pub struct AppSettings {
     // existing logical outer position until first successful placement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows_client_position: Option<[i32; 2]>,
+    // Logical desktop position of the content area, independent of title bar.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos_client_position: Option<[f32; 2]>,
     pub window_size: [f32; 2],
 }
 
@@ -65,6 +69,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             sort_by_damage: false,
+            hide_npc: false,
             hotkey: HotkeyConfig::default(),
             focus_only: false,
             auto_overlay: true,
@@ -80,6 +85,7 @@ impl Default for AppSettings {
             damage_reset_seconds: DEFAULT_DAMAGE_RESET_SECS,
             window_position: None,
             windows_client_position: None,
+            macos_client_position: None,
             window_size: DEFAULT_WINDOW_SIZE,
         }
     }
@@ -99,6 +105,8 @@ impl AppSettings {
         }
         self.window_size = normalize_window_size(self.window_size);
         self.outgoing_window = self.outgoing_window.normalized();
+        self.macos_client_position = self.macos_client_position
+            .filter(|position| position.iter().all(|coordinate| coordinate.is_finite()));
         if !self.hotkey.valid() {
             self.hotkey = HotkeyConfig::default();
         }
@@ -127,6 +135,7 @@ struct ActorIdentity {
     key: String,
     pilot: String,
     ship: Option<String>,
+    is_npc: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -178,6 +187,7 @@ struct AttackerSummary {
     key: String,
     pilot: String,
     ship: Option<String>,
+    is_npc: bool,
     last_seen: Instant,
     priority_order: u64,
     items: Vec<ThreatItem>,
@@ -231,6 +241,7 @@ struct AttackerAccumulator {
     key: String,
     pilot: String,
     ship: Option<String>,
+    is_npc: bool,
     items: Vec<ThreatItem>,
     neut_activations: Vec<NeutralizerActivation>,
     damage_hits: Vec<DamageHit>,
@@ -243,6 +254,7 @@ impl AttackerAccumulator {
             key: identity.key.clone(),
             pilot: identity.pilot.clone(),
             ship: identity.ship.clone(),
+            is_npc: identity.is_npc,
             ..Default::default()
         }
     }
@@ -280,6 +292,7 @@ impl AttackerAccumulator {
             key: self.key,
             pilot: self.pilot,
             ship: self.ship,
+            is_npc: self.is_npc,
             last_seen: now,
             priority_order: 0,
             items,
@@ -389,6 +402,7 @@ pub struct EveLogApp {
     log_directory: Option<PathBuf>,
     default_log_directories: Vec<PathBuf>,
     sort_by_damage: bool,
+    hide_npc: bool,
     hotkey: HotkeyConfig,
     hotkey_editor: Option<String>,
     recording_hotkey: bool,
@@ -412,6 +426,7 @@ pub struct EveLogApp {
     tail: Option<LogTail>,
     attackers: Vec<AttackerSummary>,
     damage_session: DamageSession,
+    player_damage_session: DamageSession,
     damage_reset_seconds: u64,
     error: Option<String>,
     stale_window_minutes: f32,
@@ -420,8 +435,6 @@ pub struct EveLogApp {
     transparency_percent: u8,
     next_priority_order: u64,
     last_poll: Instant,
-    waiting_for_new_lines: bool,
-    unrecognized_recent: bool,
     apply_startup_window_settings: bool,
     overlay_mode: OverlayMode,
     settings_height: SettingsHeight,
@@ -429,6 +442,9 @@ pub struct EveLogApp {
     geometry_settle_until: Option<Instant>,
     window_position: Option<[f32; 2]>,
     windows_client_position: Option<[i32; 2]>,
+    macos_client_position: Option<[f32; 2]>,
+    #[cfg(target_os = "macos")]
+    macos_anchor: crate::macos_geometry::ContentAnchor,
     window_size: [f32; 2],
     last_observed_geometry: Option<WindowGeometry>,
     pending_geometry: Option<WindowGeometry>,
@@ -459,6 +475,7 @@ impl EveLogApp {
             log_directory: settings.log_directory,
             default_log_directories: default_log_directories(),
             sort_by_damage: settings.sort_by_damage,
+            hide_npc: settings.hide_npc,
             hotkey: settings.hotkey,
             hotkey_editor: None,
             recording_hotkey: false,
@@ -482,6 +499,7 @@ impl EveLogApp {
             tail: None,
             attackers: Vec::new(),
             damage_session: DamageSession::default(),
+            player_damage_session: DamageSession::default(),
             damage_reset_seconds: settings.damage_reset_seconds,
             error: None,
             stale_window_minutes: settings.stale_window_minutes,
@@ -490,8 +508,6 @@ impl EveLogApp {
             transparency_percent: settings.transparency_percent,
             next_priority_order: 0,
             last_poll: Instant::now(),
-            waiting_for_new_lines: false,
-            unrecognized_recent: false,
             apply_startup_window_settings: true,
             overlay_mode,
             settings_height: SettingsHeight::default(),
@@ -499,6 +515,9 @@ impl EveLogApp {
             geometry_settle_until: None,
             window_position: settings.window_position,
             windows_client_position: settings.windows_client_position,
+            macos_client_position: settings.macos_client_position,
+            #[cfg(target_os = "macos")]
+            macos_anchor: crate::macos_geometry::ContentAnchor::from_saved(settings.macos_client_position, now),
             window_size: settings.window_size,
             last_observed_geometry: None,
             pending_geometry: None,
@@ -543,6 +562,8 @@ impl EveLogApp {
 
     fn apply_window_mode(&mut self, ctx: &egui::Context) {
         let editing = self.overlay_mode.is_editing();
+        #[cfg(target_os = "macos")]
+        self.macos_anchor.begin_from_viewport(ctx);
         // Restore native mouse input before restoring the title bar or
         // requesting focus. The hotkey still works when mouse input is off.
         if editing {
@@ -560,9 +581,9 @@ impl EveLogApp {
                 (geometry.size[1] * scale).round() as i32,
             ]));
         }
-        // Decorations may alter native frame metrics. Reapply the same client
-        // size and outer position rather than allowing repeated switches to
-        // progressively resize or move the window. Wayland may ignore position.
+        // Decorations may alter native frame metrics. Preserve the client
+        // size and restore its screen origin on Windows and macOS. Other
+        // platforms retain the previous outer position (if supported).
         ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
         if !editing {
             self.settings_height.reset();
@@ -574,7 +595,7 @@ impl EveLogApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(geometry.size[0], geometry.size[1])));
         // Windows preserves the physical client origin after native style
         // changes, avoiding title/invisible-border offsets and DPI drift.
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         if let Some([x, y]) = geometry.position {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
         }
@@ -584,6 +605,8 @@ impl EveLogApp {
             self.restore_if_minimized(ctx);
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        #[cfg(target_os = "macos")]
+        self.macos_anchor.place_for_mode(ctx, editing);
         self.apply_window_level(ctx);
         if !editing {
             // Apply after decoration/resizability changes. Native hit testing,
@@ -697,6 +720,7 @@ impl EveLogApp {
     fn current_settings(&self) -> AppSettings {
         AppSettings {
             sort_by_damage: self.sort_by_damage,
+            hide_npc: self.hide_npc,
             hotkey: self.hotkey,
             focus_only: self.focus_only,
             auto_overlay: self.overlay_mode.auto_overlay(),
@@ -712,6 +736,7 @@ impl EveLogApp {
             damage_reset_seconds: self.damage_reset_seconds,
             window_position: self.window_position,
             windows_client_position: self.windows_client_position,
+            macos_client_position: self.macos_client_position,
             window_size: self.window_size,
         }
     }
@@ -973,6 +998,13 @@ impl EveLogApp {
     fn track_window_geometry(&mut self, ctx: &egui::Context) {
         #[cfg(target_os = "windows")]
         if self.windows_window.is_minimized() { return; }
+        // Run placement verification even inside the usual geometry-settle
+        // interval. Do not treat programmatic frame corrections as user moves.
+        #[cfg(target_os = "macos")]
+        {
+            if ctx.input(|input| input.viewport().minimized == Some(true)) { return; }
+            if self.macos_anchor.update(ctx, self.overlay_mode.is_editing()) { return; }
+        }
         let now = Instant::now();
         // Ignore transient native rectangles during a decoration change. Once
         // settled, any real user movement or resize is still detected.
@@ -990,7 +1022,13 @@ impl EveLogApp {
         if !size.iter().all(|value| value.is_finite() && *value > 0.0) {
             return;
         }
-        let position = outer_rect
+        let outer_position = outer_rect
+            .map(|rect| [rect.min.x, rect.min.y])
+            .filter(|value| value.iter().all(|coordinate| coordinate.is_finite()));
+        #[cfg(not(target_os = "macos"))]
+        let position = outer_position;
+        #[cfg(target_os = "macos")]
+        let position = inner_rect
             .map(|rect| [rect.min.x, rect.min.y])
             .filter(|value| value.iter().all(|coordinate| coordinate.is_finite()));
         #[cfg(target_os = "windows")]
@@ -1008,6 +1046,18 @@ impl EveLogApp {
                 // compact height just because the settings panel expanded.
                 if self.windows_client_position != Some(origin) {
                     self.windows_client_position = Some(origin);
+                    self.save_settings_now();
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if self.last_observed_geometry.is_none() || self.macos_client_position.is_none() {
+            if let Some(position) = position {
+                if self.macos_client_position != Some(position) {
+                    // Migrate old outer-only positions after the first actual
+                    // placement; retain the old field for older releases.
+                    self.macos_client_position = Some(position);
+                    self.window_position = outer_position.or(self.window_position);
                     self.save_settings_now();
                 }
             }
@@ -1051,7 +1101,13 @@ impl EveLogApp {
 
     fn remember_geometry(&mut self, geometry: WindowGeometry) {
         if let Some(position) = geometry.position {
-            self.window_position = Some(position);
+            #[cfg(not(target_os = "macos"))]
+            { self.window_position = Some(position); }
+            #[cfg(target_os = "macos")]
+            {
+                self.macos_client_position = Some(position);
+                self.window_position = self.macos_anchor.last_outer().or(self.window_position);
+            }
             #[cfg(target_os = "windows")]
             if self.windows_window.origin().is_some() {
                 self.windows_client_position = Some([position[0].round() as i32, position[1].round() as i32]);
@@ -1127,11 +1183,10 @@ impl EveLogApp {
         self.tail = None;
         self.attackers.clear();
         self.damage_session.clear();
+        self.player_damage_session.clear();
         self.outgoing.clear();
         self.next_priority_order = 0;
         self.error = None;
-        self.waiting_for_new_lines = true;
-        self.unrecognized_recent = false;
     }
 
     fn install_tail(&mut self, tail: LogTail) {
@@ -1146,7 +1201,6 @@ impl EveLogApp {
             Ok(tail) => self.install_tail(tail),
             Err(error) => {
                 self.clear_monitoring();
-                self.waiting_for_new_lines = false;
                 self.error = Some(format!("Could not open log: {error}"));
             }
         }
@@ -1188,7 +1242,7 @@ impl EveLogApp {
         }
         self.last_poll = Instant::now();
         if self.tail.is_none() {
-            self.damage_session.expire(utc_now_millis(), self.damage_reset_seconds);
+            self.expire_damage_sessions(utc_now_millis());
             self.expire_old_attackers();
             return;
         }
@@ -1213,12 +1267,7 @@ impl EveLogApp {
                         } else {
                             report.listener = self.tail.as_ref().and_then(|tail| tail.listener.clone());
                         }
-                        if report.stats.combat_lines > 0 {
-                            self.unrecognized_recent = report.stats.unparsed_combat_lines > 0
-                                && report.stats.parsed_combat_lines == 0;
-                        }
                         self.apply_new_events(&report);
-                        self.waiting_for_new_lines = false;
                         self.error = None;
                     }
                     Err(error) => {
@@ -1234,7 +1283,7 @@ impl EveLogApp {
             }
         }
 
-        self.damage_session.expire(utc_now_millis(), self.damage_reset_seconds);
+        self.expire_damage_sessions(utc_now_millis());
         self.expire_old_attackers();
     }
 
@@ -1264,11 +1313,14 @@ impl EveLogApp {
             if previous.is_some() && previous_ship.is_none() && !update.ship_changed {
                 if let Some(ship) = update.ship.as_deref() {
                     self.damage_session.resolve_unknown_ship(&update.key, ship);
+                    if !update.is_npc {
+                        self.player_damage_session.resolve_unknown_ship(&update.key, ship);
+                    }
                 }
             }
             for hit in &update.damage_hits {
                 let ship = hit.ship.as_deref().or(previous_ship);
-                damage_hits.push((hit.timestamp_ms, DamageSource::new(&update.key, ship), hit.amount));
+                damage_hits.push((hit.timestamp_ms, DamageSource::new(&update.key, ship), hit.amount, update.is_npc));
             }
             if let Some(index) = self.attackers.iter().position(|item| item.key == update.key) {
                 let old_bucket = activity_bucket(self.attackers[index].last_seen.elapsed().as_secs());
@@ -1304,10 +1356,13 @@ impl EveLogApp {
         }
 
         damage_hits.sort_by_key(|hit| hit.0);
-        for (timestamp_ms, source, amount) in damage_hits {
+        for (timestamp_ms, source, amount, is_npc) in damage_hits {
+            if !is_npc {
+                self.player_damage_session.record(now_ms, timestamp_ms, source.clone(), amount, self.damage_reset_seconds);
+            }
             self.damage_session.record(now_ms, timestamp_ms, source, amount, self.damage_reset_seconds);
         }
-        self.damage_session.expire(now_ms, self.damage_reset_seconds);
+        self.expire_damage_sessions(now_ms);
         sort_attackers_by_activity(&mut self.attackers);
     }
 
@@ -1320,18 +1375,29 @@ impl EveLogApp {
         sort_attackers_by_activity(&mut self.attackers);
     }
 
+    // Keep the PvP encounter independent of NPC damage, including its
+    // inactivity timer. Toggling the filter restores the appropriate totals.
+    fn expire_damage_sessions(&mut self, now_ms: i64) {
+        self.damage_session.expire(now_ms, self.damage_reset_seconds);
+        self.player_damage_session.expire(now_ms, self.damage_reset_seconds);
+    }
+
+    fn displayed_damage(&self) -> &DamageSession {
+        if self.hide_npc { &self.player_damage_session } else { &self.damage_session }
+    }
+
     fn visible_attackers(&self) -> Vec<&AttackerSummary> {
         let expiry = Duration::from_secs((self.stale_window_minutes * 60.0).round() as u64);
         let mut visible: Vec<_> = self.attackers
             .iter()
-            .filter(|attacker| attacker.last_seen.elapsed() <= expiry)
+            .filter(|attacker| attacker.last_seen.elapsed() <= expiry && (!self.hide_npc || !attacker.is_npc))
             .collect();
         if self.sort_by_damage {
             // All shares have the same denominator. Sorting by exact HP is
             // equivalent to sorting by unrounded percentages. Stable sorting
             // preserves activity/priority order for equal damage amounts.
             visible.sort_by(|a, b| {
-                let amount = |attacker: &AttackerSummary| self.damage_session.amount(
+                let amount = |attacker: &AttackerSummary| self.displayed_damage().amount(
                     &DamageSource::new(&attacker.key, attacker.ship.as_deref()));
                 amount(b).total_cmp(&amount(a))
             });
@@ -1427,14 +1493,20 @@ impl eframe::App for EveLogApp {
                             if ui.add_sized(
                                 [density.points(if density.compact { 114.0 } else { 190.0 }), density.points(20.0).max(12.0)],
                                 damage_slider,
-                            ).on_hover_text("Reset all damage percentages after this many seconds without incoming damage (10–300)").changed() {
-                                self.damage_session.expire(utc_now_millis(), self.damage_reset_seconds);
+                            ).on_hover_text("Reset damage percentages after this many seconds without incoming damage (excluding NPCs when hidden)").changed() {
+                                self.expire_damage_sessions(utc_now_millis());
                                 self.mark_settings_dirty();
                             }
 
                             let sort_label = if density.compact { "Sort %" } else { "Sort by damage" };
                             if ui.checkbox(&mut self.sort_by_damage, sort_label)
                                 .on_hover_text("Highest incoming damage share first").changed() {
+                                self.overlay_mode.activity(Instant::now());
+                                self.save_settings_now();
+                            }
+
+                            if ui.checkbox(&mut self.hide_npc, "Hide NPC")
+                                .on_hover_text("Hide recognized NPC attackers and exclude their damage from percentages").changed() {
                                 self.overlay_mode.activity(Instant::now());
                                 self.save_settings_now();
                             }
@@ -1461,6 +1533,12 @@ impl eframe::App for EveLogApp {
                 + density.points(28.0).max(24.0);
             let rect = ctx.screen_rect();
             let adjustment = self.settings_height.adjust(rect.height(), required_height);
+            // AppKit may resize from its bottom edge when the temporary
+            // settings panel grows. Keep the same top-left content anchor.
+            #[cfg(target_os = "macos")]
+            if adjustment.expand_to.is_some() {
+                self.macos_anchor.begin_from_viewport(ctx);
+            }
             if let Some(minimum) = adjustment.minimum {
                 ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
                     egui::vec2(MIN_WINDOW_SIZE[0], minimum)
@@ -1470,6 +1548,8 @@ impl eframe::App for EveLogApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
                     egui::vec2(rect.width(), height)
                 ));
+                #[cfg(target_os = "macos")]
+                self.macos_anchor.place_for_mode(ctx, true);
                 // A programmatic expansion must not restart the idle timer
                 // or overwrite the user's saved overlay geometry.
                 self.geometry_settle_until = Some(Instant::now() + Duration::from_millis(300));
@@ -1497,55 +1577,23 @@ impl eframe::App for EveLogApp {
                 .fill(Color32::from_rgba_unmultiplied(3, 3, 5, panel_alpha))
                 .inner_margin(density.margin(2.0)))
             .show(ctx, |ui| {
-                if let Some(error) = &self.error {
-                    ui.add(egui::Label::new(
-                        RichText::new(error).color(Color32::from_rgb(255, 120, 120))
-                    ).wrap());
-                    return;
-                }
-
-                if self.tail.is_none() {
-                    let hint = if let Some(character) = self.settings_store.character() {
-                        if self.log_directory.is_some() {
-                            format!("Waiting for Gamelog: {character}")
-                        } else if !self.default_log_directories.is_empty() {
-                            format!("Searching Gamelogs: {character}")
-                        } else {
-                            format!("Open a Gamelog to set the folder for {character}")
-                        }
-                    } else if !self.overlay_mode.is_editing() {
-                        if self.global_shortcut_available() {
-                            format!("No log selected. {} to edit.", self.hotkey.label())
-                        } else {
-                            "No log selected. Double-click to edit.".to_owned()
-                        }
-                    } else if density.compact {
-                        "Open the active Gamelog.".to_owned()
-                    } else {
-                        "Select the active Gamelog to start monitoring new entries.".to_owned()
-                    };
-                    ui.add(egui::Label::new(
-                        RichText::new(hint).color(Color32::from_gray(150))
-                    ).wrap());
-                    return;
+                // Status hints are only useful while configuring a log.
+                // The live overlay stays silent when there is no combat to show.
+                if self.overlay_mode.is_editing() {
+                    if let Some(error) = &self.error {
+                        ui.add(egui::Label::new(
+                            RichText::new(error).color(Color32::from_rgb(255, 120, 120))
+                        ).wrap());
+                        return;
+                    }
                 }
 
                 let attackers = self.visible_attackers();
                 if attackers.is_empty() {
-                    let message = if self.waiting_for_new_lines {
-                        "Waiting for new combat records…"
-                    } else if self.unrecognized_recent {
-                        "Unrecognized combat records — check log format"
-                    } else {
-                        "No recent hostile fire"
-                    };
-                    ui.add(egui::Label::new(
-                        RichText::new(message).color(Color32::from_gray(150))
-                    ).wrap());
                     return;
                 }
 
-                let damage = &self.damage_session;
+                let damage = self.displayed_damage();
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1735,21 +1783,20 @@ fn draw_attacker(
                         .strong()
                         .color(Color32::from_rgb(236, 236, 236))
                 ).wrap());
-                // The exact item is all that is shown by default. Keep the
-                // broader classification available on demand, without a row.
+                // Classification and uncertainty are available on deliberate
+                // hover only. Keep the live card free of explanatory rows.
+                let mut tooltip = item.class_name.clone();
                 if let Some(tracker) = &item.neutralizer {
-                    response.on_hover_text(format!("{}\nEstimated peak number of identical neutralizers in this encounter; {}s observation window. Not an exact fitting or active-module count.", item.class_name, tracker.window_seconds()));
-                } else if !item.class_name.is_empty() {
-                    response.on_hover_text(item.class_name.as_str());
+                    tooltip.push_str(&format!("\nEstimated peak number of identical neutralizers in this encounter; {}s observation window. Not an exact fitting or active-module count.", tracker.window_seconds()));
                 }
-                // Preserve genuine uncertainty (e.g. ammo alone cannot
-                // identify the launcher). This is not a duplicate category.
                 if let Some(note) = &item.note {
-                    ui.add(egui::Label::new(
-                        RichText::new(note.as_str())
-                            .color(Color32::from_rgb(206, 181, 112))
-                            .small()
-                    ).wrap());
+                    if !tooltip.is_empty() {
+                        tooltip.push('\n');
+                    }
+                    tooltip.push_str(note);
+                }
+                if !tooltip.is_empty() {
+                    response.on_hover_text(tooltip);
                 }
             }
         });
@@ -1924,6 +1971,17 @@ fn add_ship_observation(map: &mut HashMap<String, String>, actor: &str) {
 fn parse_actor_identity(actor: &str) -> ActorIdentity {
     let value = actor.trim().trim_matches('/').trim();
 
+    // Exact entity names may themselves contain parentheses. Match the
+    // complete type name before interpreting the player's formatted identity.
+    if is_npc_name(value) {
+        return ActorIdentity {
+            key: format!("npc:{}", value.to_lowercase()),
+            pilot: value.to_owned(),
+            ship: None,
+            is_npc: true,
+        };
+    }
+
     if let Some(bracket_start) = value.find('[') {
         if let Some(bracket_end_rel) = value[bracket_start + 1..].find(']') {
             let bracket_end = bracket_start + 1 + bracket_end_rel;
@@ -1939,6 +1997,7 @@ fn parse_actor_identity(actor: &str) -> ActorIdentity {
                         key: pilot.to_lowercase(),
                         pilot: pilot.to_owned(),
                         ship: Some(ship.to_owned()),
+                        is_npc: false,
                     };
                 }
             }
@@ -1951,7 +2010,7 @@ fn parse_actor_identity(actor: &str) -> ActorIdentity {
         let ship = ship.trim();
         if !pilot.is_empty() && !ship.is_empty() && !pilot.contains('/') {
             return ActorIdentity {
-                key: pilot.to_lowercase(), pilot: pilot.to_owned(), ship: Some(ship.to_owned()),
+                key: pilot.to_lowercase(), pilot: pilot.to_owned(), ship: Some(ship.to_owned()), is_npc: false,
             };
         }
     }
@@ -1974,14 +2033,18 @@ fn parse_actor_identity(actor: &str) -> ActorIdentity {
                 key: pilot.to_lowercase(),
                 pilot: pilot.to_owned(),
                 ship: Some(ship.to_owned()),
+                is_npc: false,
             };
         }
     }
 
+    // Bare names are classified by exact static type name, not merely by
+    // absence of hull/corporation metadata or a faction-name prefix.
     ActorIdentity {
         key: value.to_lowercase(),
         pilot: value.to_owned(),
         ship: None,
+        is_npc: false,
     }
 }
 
@@ -2201,6 +2264,72 @@ mod tests {
         let new_contact = neut_line("2026.12.17 00:07:00", "Vargur", "Alpha", module, "0xffe57f7f");
         app.apply_new_events(&eve_log_parser::parse_text(&new_contact, None));
         assert_eq!(observed_neut_count(&app, "Alpha", module), Some(1));
+    }
+
+    #[test]
+    fn hide_npc_filters_cards_and_excludes_their_damage_from_sorting_and_shares() {
+        let mut app = EveLogApp::new(AppSettings { sort_by_damage: true, ..Default::default() });
+        let now = timestamp_millis("2026.12.17 00:01:00").unwrap();
+        let log = concat!(
+            "[2026.12.17 00:01:00] (combat) 300 from Angel Tribunus - Nova Light Missile - Hits\n",
+            "[2026.12.17 00:01:00] (combat) 60 from PlayerExample[TST](Nightmare) - Mega Pulse Laser II - Hits\n",
+            "[2026.12.17 00:01:00] (combat) 30 from Unknown Capsuleer Example - Nova Light Missile - Hits\n",
+            "[2026.12.17 00:01:00] (combat) 10 from Angel Seizer[TST](Vargur) - 800mm Repeating Cannon II - Hits\n",
+            "[2026.12.17 00:01:00] (combat) 100 from Angel Seizer - Nova Heavy Missile - Hits\n",
+        );
+        app.apply_new_events_at(&eve_log_parser::parse_text(log, None), now);
+        assert_eq!(app.visible_attackers().len(), 5);
+        assert!(app.visible_attackers()[0].is_npc);
+        assert_eq!(app.displayed_damage().total(), 500.0);
+        app.hide_npc = true;
+        let visible = app.visible_attackers();
+        assert_eq!(visible.iter().map(|a| a.pilot.as_str()).collect::<Vec<_>>(),
+            vec!["PlayerExample", "Unknown Capsuleer Example", "Angel Seizer"]);
+        assert!(visible.iter().all(|actor| !actor.is_npc));
+        assert_eq!(app.displayed_damage().total(), 100.0);
+        assert_eq!(app.displayed_damage().share_percent(&DamageSource::new("PlayerExample", Some("Nightmare"))), 60.0);
+        assert_eq!(app.displayed_damage().share_percent(&DamageSource::new("Angel Seizer", Some("Vargur"))), 10.0);
+        let settings = serde_json::to_string(&app.current_settings()).unwrap();
+        let restored: AppSettings = serde_json::from_str(&settings).unwrap();
+        assert!(restored.hide_npc);
+        assert!(!serde_json::from_str::<AppSettings>("{}").unwrap().hide_npc);
+        app.hide_npc = false;
+        assert_eq!(app.visible_attackers().len(), 5);
+        assert_eq!(app.displayed_damage().total(), 500.0);
+    }
+
+    #[test]
+    fn npc_fire_does_not_extend_player_damage_session() {
+        let mut app = EveLogApp::new(AppSettings { hide_npc: true, damage_reset_seconds: 10, ..Default::default() });
+        let start = timestamp_millis("2026.12.17 00:01:00").unwrap();
+        let log = concat!(
+            "[2026.12.17 00:01:00] (combat) 100 from PlayerExample[TST](Nightmare) - Mega Pulse Laser II - Hits\n",
+            "[2026.12.17 00:01:06] (combat) 200 from Angel Primus - Nova Heavy Missile - Hits\n",
+        );
+        app.apply_new_events_at(&eve_log_parser::parse_text(log, None), start + 6_000);
+        assert_eq!(app.displayed_damage().total(), 100.0);
+        app.expire_damage_sessions(start + 10_000);
+        assert_eq!(app.displayed_damage().total(), 0.0);
+        app.hide_npc = false;
+        assert_eq!(app.displayed_damage().total(), 300.0);
+        app.clear_monitoring();
+        assert_eq!(app.damage_session.total(), 0.0);
+        assert_eq!(app.player_damage_session.total(), 0.0);
+    }
+
+    #[test]
+    fn npc_module_only_card_is_hidden() {
+        let mut app = EveLogApp::new(AppSettings { hide_npc: true, ..Default::default() });
+        let log = concat!(
+            "Listener: ExamplePilot\n",
+            "[2026.12.17 00:01:00] (combat) <b>Warp scramble attempt</b> <font>from</font> <b>Arch Gistii Thug</b> <font>to</font> <b>Nightmare / ExamplePilot TST /</b>\n",
+        );
+        let report = eve_log_parser::parse_text(log, None);
+        app.apply_new_events(&report);
+        assert!(app.visible_attackers().is_empty());
+        app.hide_npc = false;
+        assert_eq!(app.visible_attackers().len(), 1);
+        assert!(app.visible_attackers()[0].is_npc);
     }
 
     #[test]
@@ -2558,6 +2687,8 @@ mod tests {
         assert_eq!(old.outgoing_hit_palette, HitPalette::Rarity);
         assert!(old.windows_client_position.is_none());
         assert!(old.outgoing_window.windows_client_position.is_none());
+        assert!(old.macos_client_position.is_none());
+        assert!(old.outgoing_window.macos_client_position.is_none());
         let empty_path: AppSettings = serde_json::from_str(r#"{"log_directory":""}"#).unwrap();
         assert!(empty_path.normalized().log_directory.is_none());
         let app = EveLogApp::new(AppSettings {
@@ -2567,6 +2698,7 @@ mod tests {
             outgoing_window: OutgoingWindowSettings {
                 position: Some([10.0, 20.0]),
                 windows_client_position: Some([-1200, 240]),
+                macos_client_position: None,
                 size: [110.0, 26.0],
             },
             window_size: [240.0, 180.0],
@@ -2676,6 +2808,30 @@ mod tests {
         restored.semi_transparent = true;
         assert_eq!(restored.background_alpha(), 0);
         assert_eq!(restored.panel_alpha(), if cfg!(target_os = "windows") { 1 } else { 0 });
+    }
+
+    #[test]
+    fn macos_content_positions_round_trip_and_invalid_positions_are_discarded() {
+        let settings = AppSettings {
+            macos_client_position: Some([-1220.5, 58.0]),
+            outgoing_window: OutgoingWindowSettings {
+                macos_client_position: Some([100.5, -200.0]),
+                ..OutgoingWindowSettings::default()
+            },
+            ..AppSettings::default()
+        };
+        let app = EveLogApp::new(settings);
+        let saved: AppSettings = serde_json::from_str(
+            &serde_json::to_string(&app.current_settings()).unwrap()
+        ).unwrap();
+        assert_eq!(saved.macos_client_position, Some([-1220.5, 58.0]));
+        assert_eq!(saved.outgoing_window.macos_client_position, Some([100.5, -200.0]));
+        let mut bad = saved;
+        bad.macos_client_position = Some([f32::NAN, 1.0]);
+        bad.outgoing_window.macos_client_position = Some([1.0, f32::INFINITY]);
+        let normalized = bad.normalized();
+        assert!(normalized.macos_client_position.is_none());
+        assert!(normalized.outgoing_window.macos_client_position.is_none());
     }
 
     #[test]
@@ -2819,6 +2975,7 @@ mod tests {
             key: name.to_lowercase(),
             pilot: name.to_owned(),
             ship: Some("Test Ship".to_owned()),
+            is_npc: false,
             last_seen: Instant::now() - Duration::from_secs(age_secs),
             priority_order,
             items: Vec::new(),

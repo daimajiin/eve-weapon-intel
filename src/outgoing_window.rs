@@ -113,12 +113,14 @@ pub struct OutgoingWindowSettings {
     pub position: Option<[f32; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows_client_position: Option<[i32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos_client_position: Option<[f32; 2]>,
     pub size: [f32; 2],
 }
 
 impl Default for OutgoingWindowSettings {
     fn default() -> Self {
-        Self { position: None, windows_client_position: None, size: DEFAULT_OUTGOING_SIZE }
+        Self { position: None, windows_client_position: None, macos_client_position: None, size: DEFAULT_OUTGOING_SIZE }
     }
 }
 
@@ -128,6 +130,7 @@ impl OutgoingWindowSettings {
         self.size[0] = self.size[0].clamp(MIN_OUTGOING_SIZE[0], 3000.0);
         self.size[1] = self.size[1].clamp(MIN_OUTGOING_SIZE[1], 1000.0);
         self.position = self.position.filter(|p| p.iter().all(|v| v.is_finite()));
+        self.macos_client_position = self.macos_client_position.filter(|p| p.iter().all(|v| v.is_finite()));
         self
     }
 }
@@ -159,6 +162,8 @@ pub struct OutgoingWindow {
     initial: Option<OutgoingWindowSettings>,
     editing: Option<bool>,
     settle_until: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    macos_anchor: crate::macos_geometry::ContentAnchor,
     #[cfg(target_os = "windows")]
     windows_window: crate::windows_window::WindowsWindow,
 }
@@ -167,6 +172,8 @@ impl OutgoingWindow {
     pub fn new(settings: OutgoingWindowSettings) -> Self {
         Self {
             settings: settings.normalized(), initial: None, editing: None, settle_until: None,
+            #[cfg(target_os = "macos")]
+            macos_anchor: crate::macos_geometry::ContentAnchor::default(),
             #[cfg(target_os = "windows")]
             windows_window: crate::windows_window::WindowsWindow::default(),
         }
@@ -180,6 +187,8 @@ impl OutgoingWindow {
         self.initial = None;
         self.editing = None;
         self.settle_until = None;
+        #[cfg(target_os = "macos")]
+        { self.macos_anchor = crate::macos_geometry::ContentAnchor::default(); }
         #[cfg(target_os = "windows")]
         self.windows_window.reset();
     }
@@ -195,6 +204,20 @@ impl OutgoingWindow {
         let creating = self.initial.is_none();
         let initial = *self.initial.get_or_insert(self.settings);
         let mode_changed = self.editing.is_some_and(|editing| editing != appearance.editing);
+        #[cfg(target_os = "macos")]
+        {
+            if creating {
+                // A focus-filtered child is recreated in whichever mode is
+                // currently active. Restore the same saved *content* origin.
+                self.macos_anchor = crate::macos_geometry::ContentAnchor::from_saved(
+                    initial.macos_client_position, now);
+            } else if mode_changed {
+                // The immediate viewport builder can apply decorations
+                // before invoking the callback. Use its last measured inner
+                // position, captured on the preceding frame.
+                self.macos_anchor.begin(None, now);
+            }
+        }
         #[cfg(target_os = "windows")]
         if mode_changed {
             // Capture before the immediate viewport builder applies changes.
@@ -221,7 +244,10 @@ impl OutgoingWindow {
             .with_window_level(level)
             .with_mouse_passthrough(appearance.passthrough);
         if !cfg!(target_os = "windows") || initial.windows_client_position.is_none() {
-            if let Some([x, y]) = initial.position {
+            let position = initial.position;
+            #[cfg(target_os = "macos")]
+            let position = initial.macos_client_position.or(position);
+            if let Some([x, y]) = position {
                 builder = builder.with_position(egui::pos2(x, y));
             }
         }
@@ -258,15 +284,18 @@ impl OutgoingWindow {
                 if mode_changed {
                     // Some native platforms change client geometry when the
                     // title bar is added or removed. Keep the chosen size
-                    // and outer position, without bringing this child to focus.
+                    // and (on macOS) the client origin, without stealing focus.
                     child_ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(true));
                     child_ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
                         egui::vec2(self.settings.size[0], self.settings.size[1])
                     ));
+                    #[cfg(not(target_os = "macos"))]
                     if let Some([x, y]) = self.settings.position {
                         child_ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
                     }
                     child_ctx.send_viewport_cmd(egui::ViewportCommand::Resizable(appearance.editing));
+                    #[cfg(target_os = "macos")]
+                    self.macos_anchor.place_for_mode(child_ctx, appearance.editing);
                 }
                 result.interacting = appearance.editing && child_ctx.input(|input| input.pointer.any_down());
                 result.open_settings = !appearance.editing && child_ctx.input(|input| {
@@ -274,7 +303,19 @@ impl OutgoingWindow {
                         || input.events.iter().any(|event| local_shortcut_pressed(event, appearance.hotkey))
                 });
 
-                if !self.settle_until.is_some_and(|until| now < until) {
+                #[cfg(target_os = "macos")]
+                let placing = if mode_changed {
+                    // The queued native commands have not all run yet.
+                    child_ctx.request_repaint_after(Duration::from_millis(16));
+                    true
+                } else if child_ctx.input(|input| input.viewport().minimized == Some(true)) {
+                    true
+                } else {
+                    self.macos_anchor.update(child_ctx, appearance.editing)
+                };
+                #[cfg(not(target_os = "macos"))]
+                let placing = false;
+                if !placing && !self.settle_until.is_some_and(|until| now < until) {
                     self.settle_until = None;
                     #[cfg(target_os = "windows")]
                     let needs_native_position = !self.windows_window.is_minimized()
@@ -285,7 +326,16 @@ impl OutgoingWindow {
                     let minimized = self.windows_window.is_minimized();
                     #[cfg(not(target_os = "windows"))]
                     let minimized = false;
-                    if !minimized && (appearance.editing || self.settings.position.is_none() || needs_native_position) {
+                    #[cfg(target_os = "macos")]
+                    let needs_macos_position = position_changed(
+                        self.settings.macos_client_position,
+                        child_ctx.input(|input| input.viewport().inner_rect.map(|r| [r.min.x, r.min.y]))
+                            .filter(|p| p.iter().all(|v| v.is_finite())),
+                    );
+                    #[cfg(not(target_os = "macos"))]
+                    let needs_macos_position = false;
+                    if !minimized && (appearance.editing || self.settings.position.is_none()
+                        || needs_native_position || needs_macos_position) {
                         let (outer, inner) = child_ctx.input(|input| (
                             input.viewport().outer_rect, input.viewport().inner_rect
                         ));
@@ -298,7 +348,12 @@ impl OutgoingWindow {
                             let windows_client_position = self.settings.windows_client_position;
                             #[cfg(target_os = "windows")]
                             let windows_client_position = self.windows_window.origin().or(windows_client_position);
-                            let new = OutgoingWindowSettings { size, position, windows_client_position }.normalized();
+                            let macos_client_position = self.settings.macos_client_position;
+                            #[cfg(target_os = "macos")]
+                            let macos_client_position = inner.map(|r| [r.min.x, r.min.y])
+                                .filter(|p| p.iter().all(|v| v.is_finite()))
+                                .or(macos_client_position);
+                            let new = OutgoingWindowSettings { size, position, windows_client_position, macos_client_position }.normalized();
                             if geometry_changed(self.settings, new) {
                                 self.settings = new;
                                 result.geometry_changed = true;
@@ -323,10 +378,12 @@ impl OutgoingWindow {
 }
 
 fn geometry_changed(a: OutgoingWindowSettings, b: OutgoingWindowSettings) -> bool {
-    let moves = match (a.position, b.position) {
-        (Some(a), Some(b)) => (a[0] - b[0]).abs() >= 1.0 || (a[1] - b[1]).abs() >= 1.0,
-        (None, Some(_)) => true,
-        _ => false,
+    let moves = if cfg!(target_os = "macos") && b.macos_client_position.is_some() {
+        // Outer coordinates legitimately differ between edit and overlay.
+        // Persist only actual content movement (or first migration).
+        position_changed(a.macos_client_position, b.macos_client_position)
+    } else {
+        position_changed(a.position, b.position)
     };
     let native_moves = match (a.windows_client_position, b.windows_client_position) {
         (Some(a), Some(b)) => a != b,
@@ -334,6 +391,14 @@ fn geometry_changed(a: OutgoingWindowSettings, b: OutgoingWindowSettings) -> boo
         _ => false,
     };
     moves || native_moves || (a.size[0] - b.size[0]).abs() >= 1.0 || (a.size[1] - b.size[1]).abs() >= 1.0
+}
+
+fn position_changed(a: Option<[f32; 2]>, b: Option<[f32; 2]>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => (a[0] - b[0]).abs() >= 1.0 || (a[1] - b[1]).abs() >= 1.0,
+        (None, Some(_)) => true,
+        _ => false,
+    }
 }
 
 fn quality_label(quality: HitQuality) -> &'static str {
@@ -411,7 +476,8 @@ mod tests {
     #[test]
     fn small_window_geometry_round_trip_and_restore() {
         let settings = OutgoingWindowSettings {
-            position: Some([320.0, 20.0]), windows_client_position: None, size: [80.0, 15.0],
+            position: Some([320.0, 20.0]), windows_client_position: None,
+            macos_client_position: None, size: [80.0, 15.0],
         }.normalized();
         assert_eq!(settings.size, MIN_OUTGOING_SIZE);
         let mut window = OutgoingWindow::new(settings);
@@ -421,6 +487,29 @@ mod tests {
         let restored: OutgoingWindowSettings = serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert_eq!(restored, settings);
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_decoration_shift_is_not_a_user_move() {
+        let settings = OutgoingWindowSettings {
+            position: Some([-400.0, 100.0]),
+            macos_client_position: Some([-400.0, 128.0]),
+            ..OutgoingWindowSettings::default()
+        };
+        let borderless = OutgoingWindowSettings {
+            position: settings.macos_client_position,
+            ..settings
+        };
+        assert!(!geometry_changed(settings, borderless));
+        let moved = OutgoingWindowSettings {
+            position: Some([-300.0, 128.0]),
+            macos_client_position: Some([-300.0, 128.0]),
+            ..borderless
+        };
+        assert!(geometry_changed(borderless, moved));
+        let legacy = OutgoingWindowSettings { macos_client_position: None, ..settings };
+        assert!(geometry_changed(legacy, settings));
+    }
+
     #[test]
     fn seven_distinct_rarity_colors_in_hit_quality_order() {
         let qualities = [HitQuality::Miss, HitQuality::Grazes, HitQuality::Glances,

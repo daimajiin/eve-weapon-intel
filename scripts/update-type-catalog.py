@@ -13,8 +13,8 @@ import tempfile
 from urllib.parse import urljoin, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
-# EVE inventory categories: module, charge, drone, fighter.
-CATEGORIES = {6, 7, 8, 18, 87}
+# EVE inventory categories: ship, module, charge, entity (NPC), drone, fighter.
+CATEGORIES = {6, 7, 8, 11, 18, 87}
 # Standard gun and precursor turret inventory groups; exclude drones, charges
 # and missile launchers even when their logs contain "Hits".
 TURRET_GROUPS = {53, 55, 74, 1986}
@@ -72,6 +72,7 @@ def build(types_path, groups_path):
         raise ValueError("SDE group schema was not recognized")
     ships = set()
     turrets = set()
+    npc_names = set()
     candidates = {}
     collisions = set()
     for row in records(types_path):
@@ -92,6 +93,9 @@ def build(types_path, groups_path):
             if category == 6:
                 ships.add(key)
                 continue
+            if category == 11:
+                npc_names.add(key)
+                continue
             if category == 7 and group_id in TURRET_GROUPS:
                 turrets.add(key)
             if key in candidates and candidates[key] != canonical:
@@ -102,7 +106,11 @@ def build(types_path, groups_path):
         turrets.discard(key)
     if not candidates:
         raise ValueError("SDE types contained no recognized localized names")
-    return {"aliases": candidates, "ships": sorted(ships), "turrets": sorted(turrets)}
+    # A name shared with a player hull is ambiguous when the log only
+    # supplies a bare name. Keep such sources visible.
+    npc_names.difference_update(ships)
+    return {"aliases": candidates, "ships": sorted(ships), "turrets": sorted(turrets),
+            "npc_names": sorted(npc_names)}
 
 
 def main():
@@ -118,15 +126,15 @@ def main():
         with tempfile.TemporaryDirectory() as temp:
             values = build(*download_tables(Path(temp)))
         # Guard against an unexpected partial or incompatible API reply.
-        if len(values["aliases"]) < 1000 or not values["ships"]:
-            raise ValueError(f"SDE catalog suspiciously small: {len(values['aliases'])} aliases")
+        if len(values["aliases"]) < 1000 or not values["ships"] or len(values["npc_names"]) < 100:
+            raise ValueError(f"SDE catalog suspiciously small: {len(values['aliases'])} aliases, {len(values['npc_names'])} NPC names")
     else:
         values = build(args.types, args.groups)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     temporary = args.output.with_suffix(".tmp")
     temporary.write_text(json.dumps(values, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
     temporary.replace(args.output)
-    print(f"Wrote {len(values['aliases'])} item aliases, {len(values['ships'])} ship names and {len(values['turrets'])} turret names to {args.output}")
+    print(f"Wrote {len(values['aliases'])} item aliases, {len(values['ships'])} ship names and {len(values['turrets'])} turret names, and {len(values['npc_names'])} NPC names to {args.output}")
 
 
 if __name__ == "__main__":
